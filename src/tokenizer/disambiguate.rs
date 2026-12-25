@@ -56,6 +56,12 @@ fn resolve_position(
 
     let start = t.saturating_sub(window);
     let end = (t + window + 1).min(sequence.len());
+    let prior_sum: f32 = candidates.iter().map(|c| c.prior).sum();
+    let inv_prior_sum = if prior_sum > 0.0 {
+        1.0 / prior_sum
+    } else {
+        1.0 / (candidates.len() as f32)
+    };
 
     let mut scores = Vec::with_capacity(candidates.len());
     let mut score_sum = 0.0f32;
@@ -71,7 +77,8 @@ fn resolve_position(
             support += best_prox / dist;
         }
 
-        let psi = cand.prior * (1.0 + support);
+        let norm_prior = cand.prior * inv_prior_sum;
+        let psi = norm_prior * (1.0 + support);
         scores.push(psi);
         score_sum += psi;
     }

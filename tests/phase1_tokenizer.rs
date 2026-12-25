@@ -73,7 +73,7 @@ fn build_multilingual_tokenizer() -> HybridTokenizer {
     // Context words for disambiguation
     let c_pagar = SenseCoord::new(cat_econ, sub_payment, 0.40, mask_payment).expect("pagar");
     let c_conta = SenseCoord::new(cat_econ, sub_payment, 0.50, mask_payment).expect("conta");
-    let c_sentar = SenseCoord::new(cat_object, sub_park, 0.35, mask_park).expect("sentar");
+    let c_sentar = SenseCoord::new(cat_nature, sub_park, 0.35, mask_park).expect("sentar");
     let c_praca = SenseCoord::new(cat_nature, sub_park, 0.45, mask_park).expect("praca");
     lex.insert_entry("pt", "pagar", SenseCandidate::new(c_pagar, 1.0).expect("s"), Some("pay"))
         .expect("ins");
@@ -180,5 +180,84 @@ fn empty_input_returns_sanitized_error_code() {
     assert_eq!(
         err.sanitized_message(),
         "[ERR-0200001] Input sequence must not be empty"
+    );
+}
+
+#[test]
+fn lexicon_directory_save_and_load_round_trip_preserves_dynamic_subcategories() {
+    let mut tok = build_multilingual_tokenizer();
+
+    // Trigger dynamic composite subcategory creation before saving
+    let camel_before = tok.tokenize("en", "userName").expect("camel before");
+    let sub_count_before = tok.lexicon().subcategory_count();
+
+    let dir = std::env::temp_dir().join(format!("axonr_lexicon_rt_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    tok.lexicon().save_dir(&dir).expect("save_dir");
+
+    let cfg = ModelConfig::default();
+    let mut reloaded = HybridTokenizer::from_lexicon_dir(&dir, &cfg).expect("from_lexicon_dir");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(reloaded.lexicon().subcategory_count(), sub_count_before);
+
+    let camel_after = reloaded.tokenize("en", "userName").expect("camel after");
+    assert_eq!(camel_after[0].coord.bitmask, camel_before[0].coord.bitmask);
+    assert!((camel_after[0].coord.coord - camel_before[0].coord.coord).abs() < 1e-5);
+
+    // Multilingual polysemy disambiguation preserved identically after reload
+    let fin = reloaded.tokenize("pt", "banco pagar conta").expect("fin");
+    let fur = reloaded.tokenize("pt", "sentar banco praça").expect("fur");
+    assert_eq!(
+        reloaded
+            .lexicon()
+            .translate_to_en("banco", fin[0].coord.subcategory),
+        Some("bank")
+    );
+    assert_eq!(
+        reloaded
+            .lexicon()
+            .translate_to_en("banco", fur[1].coord.subcategory),
+        Some("bench")
+    );
+}
+
+#[test]
+fn lexicon_load_dir_supports_minimal_single_tsv_and_sanitizes_errors() {
+    let dir = std::env::temp_dir().join(format!("axonr_lexicon_min_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+
+    std::fs::write(
+        dir.join("en.tsv"),
+        "# minimal single-file dictionary\nwater\tnature\tliquid\t0.25\t1.0\nfire\tnature\tenergy\t0.75\t1.0\n",
+    )
+    .expect("write en.tsv");
+
+    let cfg = ModelConfig::default();
+    let mut tok = HybridTokenizer::from_lexicon_dir(&dir, &cfg).expect("minimal load");
+    let res = tok.tokenize("en", "water fire").expect("tokenize");
+    assert_eq!(res.len(), 2);
+    assert_eq!(res[0].coord.category, res[1].coord.category);
+    assert_ne!(res[0].coord.subcategory, res[1].coord.subcategory);
+    assert!(proximity(&res[0].coord, &res[1].coord, 0.75) > 0.0);
+
+    // Malformed TSV returns sanitized [ERR-0200005]
+    std::fs::write(dir.join("bad.tsv"), "only_two_columns\tbroken\n").expect("write bad");
+    let parse_err = Lexicon::load_dir(&dir).expect_err("malformed must fail");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(parse_err, AxonError::new(ErrorCode::LexiconParseFailed));
+    assert_eq!(
+        parse_err.sanitized_message(),
+        "[ERR-0200005] Invalid lexicon file format"
+    );
+
+    // Missing directory returns sanitized [ERR-0200004] with zero path leakage
+    let missing_err = Lexicon::load_dir(&dir).expect_err("missing dir must fail");
+    assert_eq!(missing_err, AxonError::new(ErrorCode::LexiconIoFailed));
+    assert_eq!(
+        missing_err.sanitized_message(),
+        "[ERR-0200004] Lexicon directory read or write failed"
     );
 }

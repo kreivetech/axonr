@@ -4,8 +4,10 @@
 //! Implements Section 1.2 and dynamic `C`/`S` management from the `axonr` specification.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use crate::error::{AxonError, ErrorCode, Result};
+use crate::tokenizer::io::{load_lexicon_dir, save_lexicon_dir};
 use crate::tokenizer::sense::{SenseCandidate, SenseCoord};
 
 /// Metadata describing a macro category in the dynamic set `C`.
@@ -50,6 +52,24 @@ impl Lexicon {
     /// Creates an empty dynamic lexicon.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Loads a [`Lexicon`] from a directory of TSV dictionary files (`categories.tsv`,
+    /// `subcategories.tsv`, and `<lang>.tsv`), pre-populating default symbols automatically.
+    pub fn load_dir(dir: impl AsRef<Path>) -> Result<Self> {
+        load_lexicon_dir(dir.as_ref(), true)
+    }
+
+    /// Loads a [`Lexicon`] strictly from the files inside `dir` without pre-populating
+    /// default symbols.
+    pub fn load_dir_exact(dir: impl AsRef<Path>) -> Result<Self> {
+        load_lexicon_dir(dir.as_ref(), false)
+    }
+
+    /// Saves the complete [`Lexicon`] (including all dynamically created subcategories)
+    /// into `dir` as TSV files (`categories.tsv`, `subcategories.tsv`, and `<lang>.tsv`).
+    pub fn save_dir(&self, dir: impl AsRef<Path>) -> Result<()> {
+        save_lexicon_dir(self, dir.as_ref())
     }
 
     /// Creates a lexicon pre-populated with standard punctuation and operator symbols
@@ -112,6 +132,23 @@ impl Lexicon {
     /// Returns all registered category metadata entries (indexed by `c`).
     pub fn categories(&self) -> &[CategoryMeta] {
         &self.categories
+    }
+
+    /// Returns the name of macro category `id`, if present.
+    pub fn category_name(&self, id: u16) -> Option<&str> {
+        self.categories.get(usize::from(id)).map(|c| c.name.as_str())
+    }
+
+    /// Returns metadata for subcategory `id`, if present.
+    pub fn subcategory_meta(&self, id: u16) -> Option<&SubcategoryMeta> {
+        self.subcategories.get(usize::from(id))
+    }
+
+    /// Returns a sorted list of all language codes registered in the lexicon.
+    pub fn languages(&self) -> Vec<&str> {
+        let mut langs: Vec<&str> = self.entries_by_lang.keys().map(String::as_str).collect();
+        langs.sort_unstable();
+        langs
     }
 
     /// Looks up or dynamically creates a macro category in `C`.
@@ -184,7 +221,6 @@ impl Lexicon {
         let is_new_term = !lang_map.contains_key(&term_key);
         let senses = lang_map.entry(term_key.clone()).or_default();
         senses.push(candidate);
-        normalize_priors(senses);
 
         if is_new_term {
             let del_map = self.deletions_by_lang.entry(lang_key.clone()).or_default();
@@ -284,15 +320,6 @@ impl Lexicon {
 
 pub(crate) fn normalize_key(term: &str) -> String {
     term.to_lowercase()
-}
-
-fn normalize_priors(senses: &mut [SenseCandidate]) {
-    let total: f32 = senses.iter().map(|s| s.prior).sum();
-    if total > 0.0 {
-        for s in senses {
-            s.prior /= total;
-        }
-    }
 }
 
 /// Indexes 1-edit deletions (and 2-edit deletions for terms up to 16 chars)

@@ -2,14 +2,18 @@
 //! 64-bit semantic bitmasks, multilingual alignment, and Top-1 collapsed 16-byte output.
 
 pub mod disambiguate;
+pub mod io;
 pub mod lexicon;
 pub mod proximity;
 pub mod sense;
+
+use std::path::Path;
 
 use crate::config::ModelConfig;
 use crate::error::{AxonError, ErrorCode, Result};
 
 pub use disambiguate::disambiguate_sequence;
+pub use io::{load_lexicon_dir, save_lexicon_dir};
 pub use lexicon::{CategoryMeta, Lexicon, SubcategoryMeta};
 pub use proximity::{damerau_levenshtein, orthographic_similarity, resolve_term_candidates};
 pub use sense::{ResolvedToken, SenseCandidate, SenseCoord, proximity};
@@ -49,6 +53,12 @@ impl HybridTokenizer {
     /// Creates a tokenizer initialized with default symbols and [`DEFAULT_SIMILARITY_THRESHOLD`].
     pub fn with_defaults(config: &ModelConfig) -> Result<Self> {
         let lexicon = Lexicon::with_default_symbols()?;
+        Self::new(lexicon, config, DEFAULT_SIMILARITY_THRESHOLD)
+    }
+
+    /// Creates a tokenizer by loading a multilingual dictionary folder directly from disk.
+    pub fn from_lexicon_dir(dir: impl AsRef<Path>, config: &ModelConfig) -> Result<Self> {
+        let lexicon = Lexicon::load_dir(dir)?;
         Self::new(lexicon, config, DEFAULT_SIMILARITY_THRESHOLD)
     }
 

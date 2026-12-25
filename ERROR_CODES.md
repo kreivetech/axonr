@@ -35,6 +35,8 @@ Internal reference for all sanitized `axonr` error codes. Every user-facing erro
 | `ERR-0200001` | `EmptyInput` | Input sequence must not be empty |
 | `ERR-0200002` | `LexiconLookupFailed` | Lexicon lookup failed |
 | `ERR-0200003` | `SubcategoryCapacityExceeded` | Subcategory table capacity exceeded |
+| `ERR-0200004` | `LexiconIoFailed` | Lexicon directory read or write failed |
+| `ERR-0200005` | `LexiconParseFailed` | Invalid lexicon file format |
 
 ## 03: Tensor and Synthesis
 

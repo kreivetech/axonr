@@ -9,6 +9,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 - Real portable GPU and integrated GPU (iGPU) compute backend (`src/backend/gpu.rs`) powered by optional `wgpu 24` (`features = ["igpu"]` / `["wgpu"]`) with reusable scratch buffers and 5 native WGSL kernels (`matvec`, `matvec_transpose`, `accumulate_outer`, 64-bit `bitmask_jaccard`, `linear_scan`).
 - Zero-dependency cross-platform CPU, RAM, and GPU/UMA hardware profiler (`src/backend/hardware.rs`) and `ActiveBackend::auto_detect()` (`src/backend/mod.rs`).
+- Directory-based lexicon persistence (`src/tokenizer/io.rs`, `Lexicon::load_dir`, `Lexicon::save_dir`, `HybridTokenizer::from_lexicon_dir`) preserving dynamic categories, subcategories, bitmasks, and multilingual alignments in lightweight TSV files.
+
+### Fixed
+- Preserved insertion-order invariance of polysemous sense priors by normalizing prior weights during local disambiguation instead of mutating raw weights on each `Lexicon::insert_entry` call.
 
 ## [0.1.0] - 2026-12-25
 

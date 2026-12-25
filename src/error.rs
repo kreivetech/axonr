@@ -19,6 +19,8 @@ pub enum ErrorCode {
     EmptyInput,
     LexiconLookupFailed,
     SubcategoryCapacityExceeded,
+    LexiconIoFailed,
+    LexiconParseFailed,
 
     // 03: Tensor and Synthesis
     InvalidQuantizationInput,
@@ -57,6 +59,8 @@ impl ErrorCode {
             Self::EmptyInput => "ERR-0200001",
             Self::LexiconLookupFailed => "ERR-0200002",
             Self::SubcategoryCapacityExceeded => "ERR-0200003",
+            Self::LexiconIoFailed => "ERR-0200004",
+            Self::LexiconParseFailed => "ERR-0200005",
 
             Self::InvalidQuantizationInput => "ERR-0300001",
             Self::ModulationIndexOutOfBounds => "ERR-0300002",
@@ -90,6 +94,8 @@ impl ErrorCode {
             Self::EmptyInput => "Input sequence must not be empty",
             Self::LexiconLookupFailed => "Lexicon lookup failed",
             Self::SubcategoryCapacityExceeded => "Subcategory table capacity exceeded",
+            Self::LexiconIoFailed => "Lexicon directory read or write failed",
+            Self::LexiconParseFailed => "Invalid lexicon file format",
 
             Self::InvalidQuantizationInput => "Non-finite value in quantization input",
             Self::ModulationIndexOutOfBounds => "Category or subcategory index out of bounds",
