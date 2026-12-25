@@ -9,6 +9,7 @@ pub mod error;
 pub mod head;
 pub mod layer;
 pub mod tensor;
+pub mod tokenizer;
 pub mod train;
 
 pub use config::{BITMASK_BITS, ModelConfig, TrainConfig};
