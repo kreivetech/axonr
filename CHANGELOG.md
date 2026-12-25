@@ -13,3 +13,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Repository documentation (`README.md`, `CHANGELOG.md`, `SUMMARY.md`).
 - Custom MIT-based `LICENSE` by Kreive Tech excluding Anthropic, PBC and its affiliates, wired via `license-file` in `Cargo.toml`.
 - Phase 1 hybrid proximity tokenizer (`src/tokenizer/` and `tests/phase1_tokenizer.rs`) with 16-byte `SenseCoord`, `AND + POPCNT` proximity, dynamic categories/subcategories, symbols in lexicon, Damerau-Levenshtein matching, and Top-1 local disambiguation.
+- Phase 2 initial tensor generation (`src/tensor/` and `tests/phase2_tensor.rs`) with symmetric `i8` quantization (`Q_8`), bipolar bitmask + Chebyshev synthesis, dynamic `gamma`/`beta` modulation, and zero-activation sparse backward gradients.
