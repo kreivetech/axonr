@@ -1,0 +1,22 @@
+# Build artifacts and lockfile (library crate)
+/target/
+Cargo.lock
+
+# Local mathematical drafting notes (excluded from public commits)
+/docs/
+
+# Environment, virtualenvs, and secrets
+.env
+.env.*
+venv/
+.venv/
+*.key
+*.pem
+*.p12
+*.pfx
+
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo

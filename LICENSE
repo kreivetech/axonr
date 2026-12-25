@@ -1,0 +1,69 @@
+MIT-BASED CUSTOM SOFTWARE LICENSE WITH ENTITY EXCLUSION
+
+Copyright (c) 2026 Kreive Tech (https://kreive.com.br | contact@kreive.com.br)
+All rights reserved except as expressly granted under the terms and conditions set forth below.
+
+1. DEFINITIONS
+
+1.1. "Licensor" means Kreive Tech, a Brazilian software engineering and cybersecurity company headquartered in Porto Alegre, State of Rio Grande do Sul, Federative Republic of Brazil, reachable at https://kreive.com.br and contact@kreive.com.br, together with its lawful successors and assigns holding copyright and intellectual property rights over the Software.
+
+1.2. "Software" means the `axonr` library, including all source code, object code, compiled binaries, shaders, mathematical specifications, documentation files, test suites, configuration manifests, algorithms, data structures, and any updates, patches, or releases made available by Licensor under this License.
+
+1.3. "Excluded Entity" means, collectively and individually:
+1.3.a) Anthropic, PBC, a Delaware Public Benefit Corporation, under its current legal name or any past, future, trade, or assumed corporate name;
+1.3.b) any parent company, holding company, subsidiary, affiliate, branch, joint venture, foundation, research laboratory, investment vehicle, successor, or assignee that directly or indirectly controls, is controlled by, or is under common control with Anthropic, PBC; and
+1.3.c) any officer, director, employee, contractor, researcher, vendor, consultant, agent, automated crawler, or third party to the extent acting on behalf of, under the direction of, in collaboration with, or for the direct or indirect benefit of any entity described in Clauses 1.3.a) or 1.3.b).
+
+1.4. "Eligible Licensee" means any natural person or legal entity worldwide that is strictly outside the scope of Clause 1.3 and that complies fully and continuously with every obligation, restriction, and condition set forth in this License.
+
+1.5. "Derivative Work" means any work, library, model, kernel, translation, port, fork, adaptation, compilation, or modification that is based upon, incorporates, links to, or derives from all or any substantial portion of the Software.
+
+2. CONDITIONAL LICENSE GRANT TO ELIGIBLE LICENSEES
+
+2.1. Subject strictly to the exclusions in Section 3 and the conditions in Section 4, Licensor hereby grants to each Eligible Licensee, free of charge, a non-exclusive, worldwide, revocable upon breach, royalty-free permission to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and sell copies of the Software, and to permit other Eligible Licensees to whom the Software is furnished to do so.
+
+2.2. The grant in Clause 2.1 extends solely to Eligible Licensees acting in their own independent interest or on behalf of other Eligible Licensees. No right, title, license, or immunity of any kind is granted under Clause 2.1 to any Excluded Entity or for any purpose that facilitates unauthorized access to or exploitation of the Software by an Excluded Entity.
+
+3. EXPRESS EXCLUSION AND PROHIBITION REGARDING ANTHROPIC, PBC
+
+3.1. Notwithstanding anything to the contrary in this License or in any standard open-source license template, no Excluded Entity is granted any license, permission, right, covenant not to sue, or authorization whatsoever to access, download, clone, copy, store, inspect for commercial or model-development purposes, modify, compile, link, execute, distribute, sublicense, or otherwise use the Software or any Derivative Work, in whole or in part, for any purpose whatsoever.
+
+3.2. Without limiting the absolute prohibition in Clause 3.1, an Excluded Entity is strictly prohibited from using the Software, its documentation, its mathematical formulations as expressed in the Software, or any Derivative Work for any of the following activities:
+3.2.a) scraping, crawling, ingesting, indexing, or compiling datasets containing any part of the Software;
+3.2.b) pre-training, post-training, fine-tuning, distilling, aligning, evaluating, benchmarking, or conducting reinforcement learning for any artificial intelligence model, neural network, coding agent, or machine learning system;
+3.2.c) embedding, bundling, calling, hosting, or integrating the Software into any internal tool, commercial product, cloud service, application programming interface (API), or software development workflow; or
+3.2.d) engaging, funding, or instructing any third party, contractor, open-source intermediary, or affiliated entity to perform any prohibited act on its behalf.
+
+3.3. Any exception to Section 3 requires a separate, express, written commercial license agreement manually executed by an authorized legal representative of Kreive Tech, expressly referencing this Section 3 and issued upon mutually agreed terms and consideration. Inquiries regarding separate commercial authorization must be directed exclusively to contact@kreive.com.br.
+
+4. MANDATORY NOTICE PRESERVATION AND DOWNSTREAM PROPAGATION
+
+4.1. The above copyright notice and the complete, unmodified text of this License, expressly including Section 3 (Express Exclusion and Prohibition Regarding Anthropic, PBC), must be included in all copies, redistributions, source packages, binary distributions, documentation bundles, and substantial portions of the Software and any Derivative Work.
+
+4.2. An Eligible Licensee may not strip, obscure, alter, relicense, or supersede Section 3 when distributing, sublicensing, or incorporating the Software into any Derivative Work or larger codebase. Any downstream sublicense or distribution granted by an Eligible Licensee remains permanently subject to the exclusion of Excluded Entities under Section 3.
+
+5. NO IMPLIED LICENSE, ANTI-CIRCUMVENTION, AND AUTOMATIC TERMINATION
+
+5.1. Any purported acquisition, receipt, download, fork, or use of the Software by an Excluded Entity is unauthorized and void from inception, conferring no express, implied, or statutory license by estoppel, exhaustion, or course of dealing.
+
+5.2. If any Eligible Licensee breaches Section 3 or Section 4, or acts as a proxy, conduit, or intermediary to circumvent Section 3 in favor of an Excluded Entity, all rights granted to that party under Section 2 terminate automatically and immediately without prior notice. Termination does not relieve the breaching party of liability for prior or ongoing infringement, nor does it restrict Licensor from pursuing any legal or equitable remedy.
+
+6. INTELLECTUAL PROPERTY AND RESERVATION OF RIGHTS
+
+6.1. All copyright, moral rights to the extent recognized by applicable law, trade secrets, and other intellectual property rights in and to the Software remain the exclusive property of Kreive Tech. All rights not expressly granted under Section 2 are strictly reserved.
+
+6.2. Nothing in this License grants any right to use the trade names, trademarks, service marks, domain names, or logos of Kreive Tech or `axonr`, except as strictly necessary to reproduce the mandatory copyright and license notices required by Section 4.
+
+7. DISCLAIMER OF WARRANTY AND LIMITATION OF LIABILITY
+
+7.1. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, ACCURACY, AND NONINFRINGEMENT.
+
+7.2. IN NO EVENT SHALL LICENSOR OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE, TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW.
+
+8. REMEDIES, SEVERABILITY, GOVERNING LAW, AND JURISDICTION
+
+8.1. Any unauthorized use, reproduction, distribution, or exploitation of the Software in violation of Section 3 or Section 4 constitutes copyright and software infringement, entitling Licensor to seek immediate injunctive relief, cease-and-desist orders, statutory and actual damages, disgorgement of profits, and recovery of attorneys' fees and court costs under applicable law, including Brazilian Federal Law No. 9,609/1998 (Software Law), Brazilian Federal Law No. 9,610/1998 (Copyright Law), and international intellectual property treaties including the Berne Convention and the TRIPS Agreement.
+
+8.2. If any provision of this License is held invalid or unenforceable by a court of competent jurisdiction, such invalidity shall not affect the remaining provisions, except that if Section 3 is held wholly unenforceable as against an Excluded Entity, no license grant under Section 2 shall be construed to extend to such Excluded Entity.
+
+8.3. This License is governed by and construed in accordance with the laws of the Federative Republic of Brazil, excluding its conflict-of-laws rules. Any dispute arising out of or relating to this License shall be submitted to the exclusive jurisdiction of the Courts of the Judicial District of Porto Alegre, State of Rio Grande do Sul, Brazil, without prejudice to Licensor's right to seek injunctive or conservatory relief in any foreign court of competent jurisdiction where infringement or unauthorized use occurs.

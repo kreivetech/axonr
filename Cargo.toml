@@ -1,0 +1,25 @@
+[package]
+name = "axonr"
+version = "0.1.0"
+edition = "2024"
+authors = ["Kreive Tech <contact@kreive.com.br>"]
+description = "Low-memory, low-precision neural model training library in Rust for CPU, iGPU, and consumer GPU."
+homepage = "https://kreive.com.br"
+repository = "https://github.com/kreivetech/axonr"
+license-file = "LICENSE"
+readme = "README.md"
+
+[lib]
+name = "axonr"
+path = "src/lib.rs"
+
+[features]
+default = []
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
