@@ -1,7 +1,7 @@
-//! `axonr`: Low-memory, low-precision neural model training library in Rust.
+//! `axonr`: Memory-efficient neural model training library in Rust.
 //!
-//! Designed for fast execution on CPU, iGPU, and consumer GPUs without requiring
-//! high-VRAM datacenter hardware.
+//! Engineered from first principles to train capable models fast on CPUs,
+//! integrated GPUs (iGPUs), and consumer GPUs without requiring datacenter H100 hardware.
 
 pub mod backend;
 pub mod config;

@@ -6,10 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-25
+
 ### Added
 - Real portable GPU and integrated GPU (iGPU) compute backend (`src/backend/gpu.rs`) powered by optional `wgpu 24` (`features = ["igpu"]` / `["wgpu"]`) with reusable scratch buffers and 5 native WGSL kernels (`matvec`, `matvec_transpose`, `accumulate_outer`, 64-bit `bitmask_jaccard`, `linear_scan`).
 - Zero-dependency cross-platform CPU, RAM, and GPU/UMA hardware profiler (`src/backend/hardware.rs`) and `ActiveBackend::auto_detect()` (`src/backend/mod.rs`).
 - Directory-based lexicon persistence (`src/tokenizer/io.rs`, `Lexicon::load_dir`, `Lexicon::save_dir`, `HybridTokenizer::from_lexicon_dir`) preserving dynamic categories, subcategories, bitmasks, and multilingual alignments in lightweight TSV files.
+- End-to-end `ComputeBackend` / `ActiveBackend` dispatch wired directly into `ReversibleLayer`, `LayerStack`, `CrossHead`, `OutputHead`, `backward_stack`, `AxonModel`, and `Trainer` with verified CPU vs. real iGPU training parity.
+
+### Changed
+- Clarified repository and crate positioning to emphasize memory-efficient training of capable models across CPU, iGPU, and consumer GPU hardware without requiring datacenter GPUs.
 
 ### Fixed
 - Preserved insertion-order invariance of polysemous sense priors by normalizing prior weights during local disambiguation instead of mutating raw weights on each `Lexicon::insert_entry` call.

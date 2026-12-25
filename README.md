@@ -1,6 +1,6 @@
 # axonr
 
-> A low-memory, low-precision neural model training library written in Rust, built from first principles for fast execution on CPUs, integrated GPUs (iGPUs), and consumer GPUs without requiring datacenter hardware.
+> A memory-efficient neural model training library written in Rust, engineered from first principles to train capable models fast on CPUs, integrated GPUs (iGPUs), and consumer GPUs without requiring datacenter H100 hardware.
 
 ## Core Capabilities
 
@@ -17,10 +17,10 @@ Requires a recent Rust toolchain (`cargo` and `rustc`).
 ```toml
 # Zero-dependency CPU core
 [dependencies]
-axonr = "0.1"
+axonr = "0.2"
 
 # Integrated or discrete GPU acceleration via Vulkan, Metal, or DX12 (Intel, AMD, Apple, NVIDIA)
-# axonr = { version = "0.1", features = ["igpu"] }
+# axonr = { version = "0.2", features = ["igpu"] }
 ```
 
 ```bash
