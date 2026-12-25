@@ -145,6 +145,30 @@ fn morphological_variation_keeps_same_subcategory_with_distinct_r() {
     assert_eq!(seq[0].coord.category, seq[1].coord.category);
     assert_eq!(seq[0].coord.subcategory, seq[1].coord.subcategory);
     assert!(proximity(&seq[0].coord, &seq[1].coord, 0.75) >= 0.75);
+
+    // Even if "ed" exists as a standalone entry, "remembered" must resolve via morphology
+    // into "remember"'s subcategory (Section 1.3 item 1), NOT as "comp:remembered".
+    let cat_act = tok.lexicon_mut().get_or_create_category("action").expect("act");
+    let sub_mem = tok
+        .lexicon_mut()
+        .get_or_create_subcategory(cat_act, "memory", 0xAAAA_5555_0F0F_F0F0)
+        .expect("sub");
+    let c_rem = SenseCoord::new(cat_act, sub_mem, 0.30, 0xAAAA_5555_0F0F_F0F0).expect("rem");
+    let c_ed = SenseCoord::new(cat_act, sub_mem, 0.80, 0xAAAA_5555_0F0F_F0F0).expect("ed");
+    tok.lexicon_mut()
+        .insert_entry("en", "remember", SenseCandidate::new(c_rem, 1.0).expect("s"), Some("remember"))
+        .expect("ins rem");
+    tok.lexicon_mut()
+        .insert_entry("en", "ed", SenseCandidate::new(c_ed, 1.0).expect("s"), Some("ed"))
+        .expect("ins ed");
+
+    let rem_seq = tok.tokenize("en", "remember remembered").expect("rem seq");
+    assert_eq!(rem_seq[0].coord.subcategory, rem_seq[1].coord.subcategory);
+    let meta = tok
+        .lexicon()
+        .subcategory_meta(rem_seq[1].coord.subcategory)
+        .expect("meta");
+    assert!(!meta.name.starts_with("comp:"));
 }
 
 #[test]

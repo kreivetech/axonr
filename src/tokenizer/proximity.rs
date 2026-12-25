@@ -92,12 +92,14 @@ pub fn resolve_term_candidates(
         return Ok(near);
     }
 
-    if let Some(composed) = try_compose_from_components(lexicon, lang, &key)? {
-        return Ok(vec![SenseCandidate::new(composed, 1.0)?]);
-    }
-
+    // Section 1.3 item 1: morphological inflections stay in the root's subcategory with shifted r
+    // before falling back to Section 1.3 item 2 (multi-component composition like "userName").
     if let Some(inflected) = find_morphological_variation(lexicon, lang, &key) {
         return Ok(inflected);
+    }
+
+    if let Some(composed) = try_compose_from_components(lexicon, lang, &key)? {
+        return Ok(vec![SenseCandidate::new(composed, 1.0)?]);
     }
 
     let created = create_novel_subcategory(lexicon, lang, &key)?;
@@ -178,14 +180,16 @@ fn search_lang_morphology(
         return;
     };
 
-    // O(1) direct root/stem probes instead of an O(|D|) linear scan over the entire lexicon.
-    let chars: Vec<char> = key.chars().collect();
-    let len = chars.len();
-    if len < 4 {
+    // O(1) direct inflectional stem probes (strictly real morphological suffixes so
+    // compound identifiers like "userName" still compose naturally in Section 1.3 item 2).
+    if key.chars().count() < 4 || !key.chars().all(char::is_alphabetic) {
         return;
     }
 
     let mut consider = |cand_term: &str| {
+        if cand_term.chars().count() < 3 {
+            return;
+        }
         if let Some(senses) = entries.get(cand_term) {
             let sim = orthographic_similarity(key, cand_term);
             let replace = match best {
@@ -198,15 +202,14 @@ fn search_lang_morphology(
         }
     };
 
-    // 1. Direct prefix stripping (1..=4 chars, e.g., "breaking" -> "break", "hills" -> "hill")
-    for drop in 1..=4usize {
-        if len > drop && (len - drop) >= 3 {
-            let prefix: String = chars[..(len - drop)].iter().collect();
-            consider(&prefix);
+    // 1. Regular English inflection suffixes (O(1) direct lookups)
+    for suffix in ["ing", "ed", "es", "er", "est", "ly", "s"] {
+        if let Some(stem) = key.strip_suffix(suffix) {
+            consider(stem);
         }
     }
 
-    // 2. Common English spelling-change stems (O(1) probes)
+    // 2. Spelling-change stems: -ies/-ied -> -y, dropped silent 'e', doubled final consonant
     if let Some(stem) = key.strip_suffix("ies").or_else(|| key.strip_suffix("ied"))
         && stem.chars().count() >= 2
     {
@@ -216,28 +219,24 @@ fn search_lang_morphology(
         consider(&root);
     }
 
-    if let Some(stem) = key.strip_suffix("ing").or_else(|| key.strip_suffix("ed"))
+    if let Some(stem) = key
+        .strip_suffix("ing")
+        .or_else(|| key.strip_suffix("ed"))
+        .or_else(|| key.strip_suffix("er"))
+        .or_else(|| key.strip_suffix("est"))
         && stem.chars().count() >= 2
     {
-        // Dropped silent 'e': "making" -> "make", "decided" -> "decide"
         let mut with_e = String::with_capacity(stem.len() + 1);
         with_e.push_str(stem);
         with_e.push('e');
         consider(&with_e);
 
-        // Doubled final consonant: "running" -> "run", "stopped" -> "stop"
         let stem_chars: Vec<char> = stem.chars().collect();
         let slen = stem_chars.len();
         if slen >= 3 && stem_chars[slen - 1] == stem_chars[slen - 2] {
             let undoubled: String = stem_chars[..(slen - 1)].iter().collect();
             consider(&undoubled);
         }
-    }
-
-    if let Some(stem) = key.strip_suffix("es")
-        && stem.chars().count() >= 2
-    {
-        consider(stem);
     }
 }
 
@@ -265,17 +264,7 @@ fn gather_deletion_candidates(lexicon: &Lexicon, lang: &str, key: &str) -> HashS
         if let Some(entries) = lexicon.entries_for_lang(lang)
             && entries.contains_key(&del1)
         {
-            pool.insert(del1.clone());
-        }
-
-        if len >= 3 && len <= 16 {
-            let del1_chars: Vec<char> = del1.chars().collect();
-            for j in i..del1_chars.len() {
-                let del2 = omit_one(&del1_chars, j);
-                if let Some(hit) = del_index.get(&del2) {
-                    pool.extend(hit.iter().cloned());
-                }
-            }
+            pool.insert(del1);
         }
     }
 

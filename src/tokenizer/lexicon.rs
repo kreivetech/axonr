@@ -336,8 +336,9 @@ pub(crate) fn normalize_key(term: &str) -> String {
     term.to_lowercase()
 }
 
-/// Indexes 1-edit deletions (and 2-edit deletions for terms up to 16 chars)
-/// enabling amortized `O(1)` SymSpell-style candidate generation on CPU.
+/// Indexes 1-edit deletion signatures enabling amortized `O(1)` SymSpell-style candidate
+/// lookup for all `d_DL <= 1` typos (insertions, deletions, substitutions, and adjacent
+/// transpositions) with `O(|D| * L)` memory instead of `O(|D| * L^2)`.
 fn index_deletions(index: &mut HashMap<String, Vec<String>>, term: &str) {
     let chars: Vec<char> = term.chars().collect();
     let len = chars.len();
@@ -347,15 +348,7 @@ fn index_deletions(index: &mut HashMap<String, Vec<String>>, term: &str) {
 
     for i in 0..len {
         let del1 = omit_one(&chars, i);
-        push_unique(index.entry(del1.clone()).or_default(), term);
-
-        if len >= 3 && len <= 16 {
-            let del1_chars: Vec<char> = del1.chars().collect();
-            for j in i..del1_chars.len() {
-                let del2 = omit_one(&del1_chars, j);
-                push_unique(index.entry(del2).or_default(), term);
-            }
-        }
+        push_unique(index.entry(del1).or_default(), term);
     }
 }
 
