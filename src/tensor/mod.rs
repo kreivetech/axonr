@@ -39,6 +39,11 @@ impl InitialTensorEncoder {
         Ok(Self { modulation })
     }
 
+    /// Reconstructs an encoder directly from a pre-loaded [`AffineModulation`].
+    pub const fn from_modulation(modulation: AffineModulation) -> Self {
+        Self { modulation }
+    }
+
     /// Returns a read-only reference to the underlying [`AffineModulation`] parameters.
     pub fn modulation(&self) -> &AffineModulation {
         &self.modulation

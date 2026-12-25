@@ -7,7 +7,7 @@ pub mod projection;
 
 use crate::backend::{ComputeBackend, CpuBackend};
 use crate::config::ModelConfig;
-use crate::error::Result;
+use crate::error::{AxonError, ErrorCode, Result};
 use crate::tokenizer::{Lexicon, SenseCoord};
 
 pub use decode::{DecodedPrediction, binarize_logits, decode_prediction};
@@ -28,6 +28,19 @@ impl OutputHead {
     pub fn new(config: &ModelConfig, seed: u64) -> Result<Self> {
         config.validate()?;
         let projection = CrossHead::new(config.model_dim(), seed)?;
+        Ok(Self {
+            projection,
+            lambda: config.lambda,
+            huber_delta: config.huber_delta,
+        })
+    }
+
+    /// Reconstructs an [`OutputHead`] from validated `config` and a pre-loaded [`CrossHead`].
+    pub fn from_projection(config: &ModelConfig, projection: CrossHead) -> Result<Self> {
+        config.validate()?;
+        if projection.dim() != config.model_dim() {
+            return Err(AxonError::new(ErrorCode::CheckpointFormatInvalid));
+        }
         Ok(Self {
             projection,
             lambda: config.lambda,

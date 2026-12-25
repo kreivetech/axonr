@@ -22,5 +22,5 @@ Directory map for quick navigation across `axonr`.
   - `tensor/`: Phase 2 initial tensor generation (`quant.rs`, `synthesis.rs`, `modulation.rs`).
   - `layer/`: Phase 3 reversible sparse categorical layers (`state.rs`, `context.rs`, `reversible.rs`).
   - `head/`: Phase 4 65-D output head, loss, and decode (`projection.rs`, `loss.rs`, `decode.rs`).
-  - `train/`: Phase 5 reversible backward, linear scan, and factored optimizer (`backward.rs`, `optimizer.rs`).
+  - `train/`: Phase 5 reversible backward, linear scan, factored optimizer, and `.axon` checkpoint persistence (`backward.rs`, `optimizer.rs`, `checkpoint.rs`).
 - `tests/`: Integration and numerical verification suites (`phase1_tokenizer.rs` through `phase5_train.rs`).

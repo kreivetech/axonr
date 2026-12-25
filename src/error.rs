@@ -38,6 +38,8 @@ pub enum ErrorCode {
     EmptySequence,
     NonFiniteGradient,
     OptimizerStateMismatch,
+    CheckpointIoFailed,
+    CheckpointFormatInvalid,
 
     // 07: Compute Backend
     BackendUnavailable,
@@ -74,6 +76,8 @@ impl ErrorCode {
             Self::EmptySequence => "ERR-0600001",
             Self::NonFiniteGradient => "ERR-0600002",
             Self::OptimizerStateMismatch => "ERR-0600003",
+            Self::CheckpointIoFailed => "ERR-0600004",
+            Self::CheckpointFormatInvalid => "ERR-0600005",
 
             Self::BackendUnavailable => "ERR-0700001",
             Self::BackendExecutionFailed => "ERR-0700002",
@@ -109,6 +113,8 @@ impl ErrorCode {
             Self::EmptySequence => "Training sequence must contain at least two tokens",
             Self::NonFiniteGradient => "Non-finite gradient detected during training",
             Self::OptimizerStateMismatch => "Optimizer state does not match parameter shape",
+            Self::CheckpointIoFailed => "Model checkpoint read or write failed",
+            Self::CheckpointFormatInvalid => "Invalid or corrupted model checkpoint format",
 
             Self::BackendUnavailable => "Requested compute backend is unavailable",
             Self::BackendExecutionFailed => "Compute backend execution failed",

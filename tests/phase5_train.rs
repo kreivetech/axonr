@@ -301,3 +301,57 @@ fn trainer_dispatches_end_to_end_through_active_backend_with_cpu_parity() {
 
     assert!(last_auto.mean_loss < initial_loss);
 }
+
+#[test]
+fn model_bundle_save_and_load_preserves_exact_predictions_and_sanitizes_corruption() {
+    let model_cfg = ModelConfig {
+        num_layers: 2,
+        rank: 8,
+        k_max: 4,
+        ..ModelConfig::default()
+    };
+    let lex = build_training_lexicon();
+    let mut tok = HybridTokenizer::new(lex, &model_cfg, DEFAULT_SIMILARITY_THRESHOLD).expect("tok");
+    let tokens = tok.tokenize("en", "cat drinks water").expect("tokens");
+
+    let mut model = AxonModel::new(
+        model_cfg.clone(),
+        tok.lexicon().category_count(),
+        tok.lexicon().subcategory_count(),
+        31415,
+    )
+    .expect("model");
+    let mut trainer = Trainer::new(&model_cfg, TrainConfig::default()).expect("trainer");
+    trainer.train_step(&mut model, &tokens).expect("step");
+
+    let pred_before = model.predict_next(&tokens[..2]).expect("pred before");
+
+    let dir = std::env::temp_dir().join(format!("axonr_bundle_rt_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    model.save_bundle(tok.lexicon(), &dir).expect("save_bundle");
+    assert!(dir.join("model.axon").is_file());
+    assert!(dir.join("config.json").is_file());
+    assert!(dir.join("lexicon").join("en.tsv").is_file());
+
+    let (mut reloaded_model, reloaded_lex) = AxonModel::load_bundle(&dir).expect("load_bundle");
+    let pred_after = reloaded_model
+        .predict_next(&tokens[..2])
+        .expect("pred after");
+    assert_eq!(pred_before, pred_after);
+    assert_eq!(
+        reloaded_lex.subcategory_count(),
+        tok.lexicon().subcategory_count()
+    );
+
+    // Corrupted checkpoint header returns sanitized [ERR-0600005]
+    let bad_path = dir.join("corrupt.axon");
+    std::fs::write(&bad_path, b"NOPE1234").expect("write bad");
+    let err = AxonModel::load_checkpoint(&bad_path).expect_err("corrupt must fail");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(err, AxonError::new(ErrorCode::CheckpointFormatInvalid));
+    assert_eq!(
+        err.sanitized_message(),
+        "[ERR-0600005] Invalid or corrupted model checkpoint format"
+    );
+}

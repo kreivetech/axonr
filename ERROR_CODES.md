@@ -66,6 +66,8 @@ Internal reference for all sanitized `axonr` error codes. Every user-facing erro
 | `ERR-0600001` | `EmptySequence` | Training sequence must contain at least two tokens |
 | `ERR-0600002` | `NonFiniteGradient` | Non-finite gradient detected during training |
 | `ERR-0600003` | `OptimizerStateMismatch` | Optimizer state does not match parameter shape |
+| `ERR-0600004` | `CheckpointIoFailed` | Model checkpoint read or write failed |
+| `ERR-0600005` | `CheckpointFormatInvalid` | Invalid or corrupted model checkpoint format |
 
 ## 07: Compute Backend
 

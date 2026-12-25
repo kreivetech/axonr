@@ -3,7 +3,10 @@
 //! exact full-sequence reverse scan backward, and the factored adaptive optimizer.
 
 pub mod backward;
+pub mod checkpoint;
 pub mod optimizer;
+
+use std::path::Path;
 
 use crate::backend::{ActiveBackend, ComputeBackend, CpuBackend, GpuBackend};
 use crate::config::{ModelConfig, TrainConfig};
@@ -14,6 +17,10 @@ use crate::tensor::InitialTensorEncoder;
 use crate::tokenizer::{Lexicon, ResolvedToken};
 
 pub use backward::{backward_stack, backward_stack_with_backend};
+pub use checkpoint::{
+    CHECKPOINT_MAGIC, CHECKPOINT_VERSION, load_checkpoint, load_model_bundle, save_checkpoint,
+    save_model_bundle,
+};
 pub use optimizer::{FactoredMatrixState, FactoredOptimizer, VectorRmsState};
 
 /// End-to-end `axonr` neural model combining Phases 2, 3, and 4.
@@ -45,6 +52,42 @@ impl AxonModel {
             stack,
             head,
         })
+    }
+
+    /// Reconstructs an [`AxonModel`] directly from pre-validated component parts.
+    pub(crate) const fn from_parts(
+        config: ModelConfig,
+        encoder: InitialTensorEncoder,
+        stack: LayerStack,
+        head: OutputHead,
+    ) -> Self {
+        Self {
+            config,
+            encoder,
+            stack,
+            head,
+        }
+    }
+
+    /// Saves this model's weights and configuration to a compact binary `.axon` file.
+    pub fn save_checkpoint(&self, path: impl AsRef<Path>) -> Result<()> {
+        save_checkpoint(self, path.as_ref())
+    }
+
+    /// Loads an [`AxonModel`] from a compact binary `.axon` file.
+    pub fn load_checkpoint(path: impl AsRef<Path>) -> Result<Self> {
+        load_checkpoint(path.as_ref())
+    }
+
+    /// Saves a complete portable model bundle (`model.axon`, `config.json`, `lexicon/`)
+    /// ready for Hugging Face or local deployment.
+    pub fn save_bundle(&self, lexicon: &Lexicon, dir: impl AsRef<Path>) -> Result<()> {
+        save_model_bundle(self, lexicon, dir.as_ref())
+    }
+
+    /// Loads a complete model bundle (`model.axon` + `lexicon/`) from `dir`.
+    pub fn load_bundle(dir: impl AsRef<Path>) -> Result<(Self, Lexicon)> {
+        load_model_bundle(dir.as_ref())
     }
 
     /// Returns the validated [`ModelConfig`].

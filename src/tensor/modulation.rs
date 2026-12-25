@@ -149,6 +149,41 @@ impl AffineModulation {
         (self.num_categories + self.num_subcategories) * self.dim * bytes_per_param
     }
 
+    /// Returns the flat row-major `gamma` slice (`|C| * d`).
+    pub fn gamma_data(&self) -> &[f32] {
+        &self.gamma
+    }
+
+    /// Returns the flat row-major `beta` slice (`|S| * d`).
+    pub fn beta_data(&self) -> &[f32] {
+        &self.beta
+    }
+
+    /// Reconstructs an [`AffineModulation`] directly from validated checkpoint weight buffers.
+    pub fn from_raw(
+        dim: usize,
+        num_categories: usize,
+        num_subcategories: usize,
+        gamma: Vec<f32>,
+        beta: Vec<f32>,
+    ) -> Result<Self> {
+        if dim <= BITMASK_BITS {
+            return Err(AxonError::new(ErrorCode::InvalidModelDimension));
+        }
+        if gamma.len() != num_categories.saturating_mul(dim)
+            || beta.len() != num_subcategories.saturating_mul(dim)
+        {
+            return Err(AxonError::new(ErrorCode::CheckpointFormatInvalid));
+        }
+        Ok(Self {
+            dim,
+            num_categories,
+            num_subcategories,
+            gamma,
+            beta,
+        })
+    }
+
     /// Dynamically grows `gamma` (filled with `1.0`) and `beta` (filled with `0.0`)
     /// so `category` and `subcategory` are always in bounds.
     pub fn ensure_capacity(&mut self, category: u16, subcategory: u16) {

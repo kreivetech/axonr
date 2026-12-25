@@ -45,6 +45,27 @@ impl LayerStack {
         })
     }
 
+    /// Reconstructs a [`LayerStack`] from validated `config` and pre-loaded `layers`.
+    pub fn from_layers(config: &ModelConfig, layers: Vec<ReversibleLayer>) -> Result<Self> {
+        config.validate()?;
+        let half_dim = config.half_dim();
+        if layers.len() != config.num_layers {
+            return Err(AxonError::new(ErrorCode::CheckpointFormatInvalid));
+        }
+        for layer in &layers {
+            if layer.half_dim() != half_dim || layer.rank() != config.rank {
+                return Err(AxonError::new(ErrorCode::CheckpointFormatInvalid));
+            }
+        }
+        Ok(Self {
+            layers,
+            half_dim,
+            k_max: config.k_max,
+            lambda: config.lambda,
+            energy_decay: config.energy_decay,
+        })
+    }
+
     /// Returns read-only slice of all stacked layers.
     pub fn layers(&self) -> &[ReversibleLayer] {
         &self.layers

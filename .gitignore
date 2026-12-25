@@ -2,8 +2,10 @@
 /target/
 Cargo.lock
 
-# Local mathematical drafting notes (excluded from public commits)
+# Local mathematical drafting notes and training data/artifacts (excluded from git)
 /docs/
+/data/
+/runs/
 
 # Environment, virtualenvs, and secrets
 .env
