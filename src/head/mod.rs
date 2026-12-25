@@ -5,6 +5,7 @@ pub mod decode;
 pub mod loss;
 pub mod projection;
 
+use crate::backend::{ComputeBackend, CpuBackend};
 use crate::config::ModelConfig;
 use crate::error::Result;
 use crate::tokenizer::{Lexicon, SenseCoord};
@@ -44,24 +45,48 @@ impl OutputHead {
         &mut self.projection
     }
 
-    /// Computes the 65-D coordinate prediction from final layer output `y_t`.
+    /// Computes the 65-D coordinate prediction from final layer output `y_t` on CPU.
     pub fn forward(&self, y: &[f32]) -> Result<HeadPrediction> {
-        self.projection.forward(y)
+        self.forward_with_backend(y, &CpuBackend::single_thread())
+    }
+
+    /// Computes the 65-D coordinate prediction dispatching through `backend`.
+    pub fn forward_with_backend(
+        &self,
+        y: &[f32],
+        backend: &dyn ComputeBackend,
+    ) -> Result<HeadPrediction> {
+        self.projection.forward_with_backend(y, backend)
     }
 
     /// Runs forward projection, computes hybrid Squared Hinge + Huber loss against `target`,
-    /// accumulates parameter gradients into `grads`, and returns `(LossOutput, dy_t)`.
+    /// accumulates parameter gradients into `grads`, and returns `(LossOutput, dy_t)` on CPU.
     pub fn loss_and_backward(
         &self,
         y: &[f32],
         target: &SenseCoord,
         grads: &mut HeadGrads,
     ) -> Result<(LossOutput, Vec<f32>)> {
-        let pred = self.projection.forward(y)?;
+        self.loss_and_backward_with_backend(y, target, grads, &CpuBackend::single_thread())
+    }
+
+    /// Runs forward projection, hybrid loss, and backward projection dispatching through `backend`.
+    pub fn loss_and_backward_with_backend(
+        &self,
+        y: &[f32],
+        target: &SenseCoord,
+        grads: &mut HeadGrads,
+        backend: &dyn ComputeBackend,
+    ) -> Result<(LossOutput, Vec<f32>)> {
+        let pred = self.projection.forward_with_backend(y, backend)?;
         let loss_out = hybrid_loss(&pred, target, self.lambda, self.huber_delta)?;
-        let dy = self
-            .projection
-            .backward(y, &loss_out.d_p_bit, loss_out.d_p_r, grads)?;
+        let dy = self.projection.backward_with_backend(
+            y,
+            &loss_out.d_p_bit,
+            loss_out.d_p_r,
+            grads,
+            backend,
+        )?;
         Ok((loss_out, dy))
     }
 

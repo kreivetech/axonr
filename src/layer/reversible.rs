@@ -13,6 +13,7 @@
 //! Reversing a layer reconstructs `x = [x^(1) || x^(2)]` directly from `y` and `Q_8(ctx_t)`
 //! with `O(1)` activation memory across depth `L`.
 
+use crate::backend::{ComputeBackend, CpuBackend};
 use crate::error::{AxonError, ErrorCode, Result};
 use crate::layer::context::read_context;
 use crate::layer::state::{LayerState, StepTrace};
@@ -163,8 +164,18 @@ impl ReversibleLayer {
         4 * self.half_dim * self.rank + 5 * self.half_dim
     }
 
-    /// Evaluates block `F(x2, ctx)` returning `(z_t, pre_act, hidden)`.
+    /// Evaluates block `F(x2, ctx)` on the single-thread CPU backend, returning `(z_t, pre_act, hidden)`.
     pub fn eval_f(&self, x2: &[f32], ctx: &[f32]) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        self.eval_f_with_backend(x2, ctx, &CpuBackend::single_thread())
+    }
+
+    /// Evaluates block `F(x2, ctx)` dispatching matrix products through `backend`.
+    pub fn eval_f_with_backend(
+        &self,
+        x2: &[f32],
+        ctx: &[f32],
+        backend: &dyn ComputeBackend,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
         if x2.len() != self.half_dim || ctx.len() != self.half_dim {
             return Err(AxonError::new(ErrorCode::DimensionMismatch));
         }
@@ -174,8 +185,10 @@ impl ReversibleLayer {
             sum_in[j] = x2[j] + ctx[j];
         }
 
-        let hidden = matvec(&self.v1, self.rank, self.half_dim, &sum_in);
-        let proj = matvec(&self.u1, self.half_dim, self.rank, &hidden);
+        let mut hidden = vec![0.0f32; self.rank];
+        backend.matvec(&self.v1, self.rank, self.half_dim, &sum_in, &mut hidden)?;
+        let mut proj = vec![0.0f32; self.half_dim];
+        backend.matvec(&self.u1, self.half_dim, self.rank, &hidden, &mut proj)?;
 
         let mut pre_act = vec![0.0f32; self.half_dim];
         let mut z_t = vec![0.0f32; self.half_dim];
@@ -188,14 +201,25 @@ impl ReversibleLayer {
         Ok((z_t, pre_act, hidden))
     }
 
-    /// Evaluates block `G(y1)` returning `(g_out, pre_act, hidden)`.
+    /// Evaluates block `G(y1)` on the single-thread CPU backend, returning `(g_out, pre_act, hidden)`.
     pub fn eval_g(&self, y1: &[f32]) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        self.eval_g_with_backend(y1, &CpuBackend::single_thread())
+    }
+
+    /// Evaluates block `G(y1)` dispatching matrix products through `backend`.
+    pub fn eval_g_with_backend(
+        &self,
+        y1: &[f32],
+        backend: &dyn ComputeBackend,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
         if y1.len() != self.half_dim {
             return Err(AxonError::new(ErrorCode::DimensionMismatch));
         }
 
-        let hidden = matvec(&self.v2, self.rank, self.half_dim, y1);
-        let proj = matvec(&self.u2, self.half_dim, self.rank, &hidden);
+        let mut hidden = vec![0.0f32; self.rank];
+        backend.matvec(&self.v2, self.rank, self.half_dim, y1, &mut hidden)?;
+        let mut proj = vec![0.0f32; self.half_dim];
+        backend.matvec(&self.u2, self.half_dim, self.rank, &hidden, &mut proj)?;
 
         let mut pre_act = vec![0.0f32; self.half_dim];
         let mut g_out = vec![0.0f32; self.half_dim];
@@ -208,17 +232,28 @@ impl ReversibleLayer {
         Ok((g_out, pre_act, hidden))
     }
 
-    /// Executes one reversible forward token step, updating `state` in place and returning
-    /// `(y_t, StepTrace)`.
-    ///
-    /// Evaluates `F` on the dequantized `Q_8(ctx_t)` so [`Self::reverse_token`] recovers
-    /// `x_t` with full floating-point precision from `ctx_i8` alone.
+    /// Executes one reversible forward token step on the default CPU backend.
     pub fn forward_token(
         &self,
         x: &[f32],
         sense: &SenseCoord,
         state: &mut LayerState,
         lambda: f32,
+    ) -> Result<(Vec<f32>, StepTrace)> {
+        self.forward_token_with_backend(x, sense, state, lambda, &CpuBackend::single_thread())
+    }
+
+    /// Executes one reversible forward token step dispatching projections through `backend`.
+    ///
+    /// Evaluates `F` on the dequantized `Q_8(ctx_t)` so [`Self::reverse_token_with_backend`]
+    /// recovers `x_t` with full floating-point precision from `ctx_i8` alone.
+    pub fn forward_token_with_backend(
+        &self,
+        x: &[f32],
+        sense: &SenseCoord,
+        state: &mut LayerState,
+        lambda: f32,
+        backend: &dyn ComputeBackend,
     ) -> Result<(Vec<f32>, StepTrace)> {
         let d = self.model_dim();
         if x.len() != d || state.half_dim() != self.half_dim {
@@ -234,13 +269,13 @@ impl ReversibleLayer {
         let mut ctx_hat = vec![0.0f32; self.half_dim];
         dequantize_slice_i8(&ctx_i8, &mut ctx_hat)?;
 
-        let (z_t, _, _) = self.eval_f(x2, &ctx_hat)?;
+        let (z_t, _, _) = self.eval_f_with_backend(x2, &ctx_hat, backend)?;
         let mut y = vec![0.0f32; d];
         for j in 0..self.half_dim {
             y[j] = x1[j] + z_t[j];
         }
 
-        let (g_out, _, _) = self.eval_g(&y[..self.half_dim])?;
+        let (g_out, _, _) = self.eval_g_with_backend(&y[..self.half_dim], backend)?;
         for j in 0..self.half_dim {
             y[self.half_dim + j] = x2[j] + g_out[j];
         }
@@ -262,15 +297,25 @@ impl ReversibleLayer {
     }
 
     /// Reconstructs input `x_t = [x^(1) || x^(2)]` and `z_t` from output `y_t` and `ctx_i8`
-    /// without reading any saved layer inputs from RAM.
+    /// on the default CPU backend.
     pub fn reverse_token(&self, y: &[f32], ctx_i8: &[i8]) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.reverse_token_with_backend(y, ctx_i8, &CpuBackend::single_thread())
+    }
+
+    /// Reconstructs input `x_t = [x^(1) || x^(2)]` and `z_t` dispatching through `backend`.
+    pub fn reverse_token_with_backend(
+        &self,
+        y: &[f32],
+        ctx_i8: &[i8],
+        backend: &dyn ComputeBackend,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
         let d = self.model_dim();
         if y.len() != d || ctx_i8.len() != self.half_dim {
             return Err(AxonError::new(ErrorCode::DimensionMismatch));
         }
 
         let (y1, y2) = y.split_at(self.half_dim);
-        let (g_out, _, _) = self.eval_g(y1)?;
+        let (g_out, _, _) = self.eval_g_with_backend(y1, backend)?;
 
         let mut x = vec![0.0f32; d];
         for j in 0..self.half_dim {
@@ -280,7 +325,7 @@ impl ReversibleLayer {
         let mut ctx_hat = vec![0.0f32; self.half_dim];
         dequantize_slice_i8(ctx_i8, &mut ctx_hat)?;
 
-        let (z_t, _, _) = self.eval_f(&x[self.half_dim..], &ctx_hat)?;
+        let (z_t, _, _) = self.eval_f_with_backend(&x[self.half_dim..], &ctx_hat, backend)?;
         for j in 0..self.half_dim {
             x[j] = y1[j] - z_t[j];
         }
@@ -288,29 +333,42 @@ impl ReversibleLayer {
         Ok((x, z_t))
     }
 
-    /// Accumulates gradients for block `G` (`d_wg`, `d_u2`, `d_v2`) and returns
-    /// `(dG / dy1)^T * dg_out`.
+    /// Accumulates gradients for block `G` on the default CPU backend.
     pub fn backward_g(
         &self,
         y1: &[f32],
         dg_out: &[f32],
         grads: &mut LayerGrads,
     ) -> Result<Vec<f32>> {
+        self.backward_g_with_backend(y1, dg_out, grads, &CpuBackend::single_thread())
+    }
+
+    /// Accumulates gradients for block `G` (`d_wg`, `d_u2`, `d_v2`) dispatching matrix
+    /// operations through `backend` and returns `(dG / dy1)^T * dg_out`.
+    pub fn backward_g_with_backend(
+        &self,
+        y1: &[f32],
+        dg_out: &[f32],
+        grads: &mut LayerGrads,
+        backend: &dyn ComputeBackend,
+    ) -> Result<Vec<f32>> {
         if y1.len() != self.half_dim || dg_out.len() != self.half_dim {
             return Err(AxonError::new(ErrorCode::DimensionMismatch));
         }
 
-        let (_, pre_act, hidden) = self.eval_g(y1)?;
+        let (_, pre_act, hidden) = self.eval_g_with_backend(y1, backend)?;
         let mut d_pre = vec![0.0f32; self.half_dim];
         for j in 0..self.half_dim {
             d_pre[j] = dg_out[j] * softsign_deriv(pre_act[j]);
             grads.d_wg[j] += d_pre[j] * y1[j];
         }
 
-        accumulate_outer(&mut grads.d_u2, &d_pre, &hidden);
-        let d_hidden = matvec_transpose(&self.u2, self.half_dim, self.rank, &d_pre);
-        accumulate_outer(&mut grads.d_v2, &d_hidden, y1);
-        let d_y1_proj = matvec_transpose(&self.v2, self.rank, self.half_dim, &d_hidden);
+        backend.accumulate_outer(&mut grads.d_u2, &d_pre, &hidden)?;
+        let mut d_hidden = vec![0.0f32; self.rank];
+        backend.matvec_transpose(&self.u2, self.half_dim, self.rank, &d_pre, &mut d_hidden)?;
+        backend.accumulate_outer(&mut grads.d_v2, &d_hidden, y1)?;
+        let mut d_y1_proj = vec![0.0f32; self.half_dim];
+        backend.matvec_transpose(&self.v2, self.rank, self.half_dim, &d_hidden, &mut d_y1_proj)?;
 
         let mut d_y1 = vec![0.0f32; self.half_dim];
         for j in 0..self.half_dim {
@@ -320,8 +378,7 @@ impl ReversibleLayer {
         Ok(d_y1)
     }
 
-    /// Accumulates gradients for block `F` (`d_wx`, `d_wctx`, `d_u1`, `d_v1`) and returns
-    /// `(d_x2_from_f, d_ctx)`.
+    /// Accumulates gradients for block `F` on the default CPU backend.
     pub fn backward_f(
         &self,
         x2: &[f32],
@@ -329,11 +386,25 @@ impl ReversibleLayer {
         df_out: &[f32],
         grads: &mut LayerGrads,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
-        if x2.len() != self.half_dim || ctx.len() != self.half_dim || df_out.len() != self.half_dim {
+        self.backward_f_with_backend(x2, ctx, df_out, grads, &CpuBackend::single_thread())
+    }
+
+    /// Accumulates gradients for block `F` (`d_wx`, `d_wctx`, `d_u1`, `d_v1`) dispatching
+    /// matrix operations through `backend` and returns `(d_x2_from_f, d_ctx)`.
+    pub fn backward_f_with_backend(
+        &self,
+        x2: &[f32],
+        ctx: &[f32],
+        df_out: &[f32],
+        grads: &mut LayerGrads,
+        backend: &dyn ComputeBackend,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        if x2.len() != self.half_dim || ctx.len() != self.half_dim || df_out.len() != self.half_dim
+        {
             return Err(AxonError::new(ErrorCode::DimensionMismatch));
         }
 
-        let (_, pre_act, hidden) = self.eval_f(x2, ctx)?;
+        let (_, pre_act, hidden) = self.eval_f_with_backend(x2, ctx, backend)?;
         let mut d_pre = vec![0.0f32; self.half_dim];
         let mut sum_in = vec![0.0f32; self.half_dim];
         for j in 0..self.half_dim {
@@ -343,10 +414,12 @@ impl ReversibleLayer {
             sum_in[j] = x2[j] + ctx[j];
         }
 
-        accumulate_outer(&mut grads.d_u1, &d_pre, &hidden);
-        let d_hidden = matvec_transpose(&self.u1, self.half_dim, self.rank, &d_pre);
-        accumulate_outer(&mut grads.d_v1, &d_hidden, &sum_in);
-        let d_sum = matvec_transpose(&self.v1, self.rank, self.half_dim, &d_hidden);
+        backend.accumulate_outer(&mut grads.d_u1, &d_pre, &hidden)?;
+        let mut d_hidden = vec![0.0f32; self.rank];
+        backend.matvec_transpose(&self.u1, self.half_dim, self.rank, &d_pre, &mut d_hidden)?;
+        backend.accumulate_outer(&mut grads.d_v1, &d_hidden, &sum_in)?;
+        let mut d_sum = vec![0.0f32; self.half_dim];
+        backend.matvec_transpose(&self.v1, self.rank, self.half_dim, &d_hidden, &mut d_sum)?;
 
         let mut d_x2 = vec![0.0f32; self.half_dim];
         let mut d_ctx = vec![0.0f32; self.half_dim];
@@ -356,44 +429,6 @@ impl ReversibleLayer {
         }
 
         Ok((d_x2, d_ctx))
-    }
-}
-
-/// Computes `y = M * x` for row-major matrix `M` (`rows x cols`).
-fn matvec(m: &[f32], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
-    let mut out = vec![0.0f32; rows];
-    for i in 0..rows {
-        let row = &m[i * cols..(i + 1) * cols];
-        let mut acc = 0.0f32;
-        for j in 0..cols {
-            acc += row[j] * x[j];
-        }
-        out[i] = acc;
-    }
-    out
-}
-
-/// Computes `y = M^T * x` for row-major matrix `M` (`rows x cols`).
-fn matvec_transpose(m: &[f32], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
-    let mut out = vec![0.0f32; cols];
-    for i in 0..rows {
-        let xi = x[i];
-        let row = &m[i * cols..(i + 1) * cols];
-        for j in 0..cols {
-            out[j] += row[j] * xi;
-        }
-    }
-    out
-}
-
-/// Accumulates outer product `dst += a * b^T` into row-major matrix `dst` (`a.len() x b.len()`).
-fn accumulate_outer(dst: &mut [f32], a: &[f32], b: &[f32]) {
-    let cols = b.len();
-    for (i, &ai) in a.iter().enumerate() {
-        let row = &mut dst[i * cols..(i + 1) * cols];
-        for j in 0..cols {
-            row[j] += ai * b[j];
-        }
     }
 }
 

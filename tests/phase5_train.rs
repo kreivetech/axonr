@@ -231,3 +231,73 @@ fn short_sequence_and_non_finite_gradient_return_sanitized_errors() {
         "[ERR-0600002] Non-finite gradient detected during training"
     );
 }
+
+#[test]
+fn trainer_dispatches_end_to_end_through_active_backend_with_cpu_parity() {
+    use axonr::backend::{ActiveBackend, ComputeBackend, CpuBackend};
+
+    let model_cfg = ModelConfig {
+        num_layers: 2,
+        rank: 8,
+        k_max: 4,
+        ..ModelConfig::default()
+    };
+    let train_cfg = TrainConfig {
+        learning_rate: 1e-2,
+        ..TrainConfig::default()
+    };
+
+    let lex = build_training_lexicon();
+    let mut tok = HybridTokenizer::new(lex, &model_cfg, DEFAULT_SIMILARITY_THRESHOLD).expect("tok");
+    let tokens = tok.tokenize("en", "cat drinks water").expect("tokenize");
+
+    let mut model_cpu = AxonModel::new(
+        model_cfg.clone(),
+        tok.lexicon().category_count(),
+        tok.lexicon().subcategory_count(),
+        2026,
+    )
+    .expect("model cpu");
+    let mut model_auto = model_cpu.clone();
+
+    let mut trainer_cpu = Trainer::with_backend(
+        &model_cfg,
+        train_cfg.clone(),
+        ActiveBackend::Cpu(CpuBackend::single_thread()),
+    )
+    .expect("trainer cpu");
+    let mut trainer_auto = Trainer::new(&model_cfg, train_cfg).expect("trainer auto");
+
+    assert!(!trainer_auto.backend().capabilities().name.is_empty());
+
+    let mut last_cpu = trainer_cpu
+        .train_step(&mut model_cpu, &tokens)
+        .expect("cpu step 1");
+    let mut last_auto = trainer_auto
+        .train_step(&mut model_auto, &tokens)
+        .expect("auto step 1");
+    assert!(
+        (last_cpu.mean_loss - last_auto.mean_loss).abs() < 1e-4,
+        "step 1 parity: cpu={} auto={}",
+        last_cpu.mean_loss,
+        last_auto.mean_loss
+    );
+
+    let initial_loss = last_auto.mean_loss;
+    for _ in 0..4 {
+        last_cpu = trainer_cpu
+            .train_step(&mut model_cpu, &tokens)
+            .expect("cpu step");
+        last_auto = trainer_auto
+            .train_step(&mut model_auto, &tokens)
+            .expect("auto step");
+        assert!(
+            (last_cpu.mean_loss - last_auto.mean_loss).abs() < 1e-3,
+            "multi-step parity: cpu={} auto={}",
+            last_cpu.mean_loss,
+            last_auto.mean_loss
+        );
+    }
+
+    assert!(last_auto.mean_loss < initial_loss);
+}

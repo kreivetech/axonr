@@ -5,6 +5,7 @@ pub mod context;
 pub mod reversible;
 pub mod state;
 
+use crate::backend::{ComputeBackend, CpuBackend};
 use crate::config::ModelConfig;
 use crate::error::{AxonError, ErrorCode, Result};
 use crate::tokenizer::ResolvedToken;
@@ -64,14 +65,26 @@ impl LayerStack {
         (1 + self.k_max) * self.half_dim
     }
 
-    /// Runs a full sequence `xs` (`T x d`) through all `L` reversible layers.
-    ///
-    /// Returns `(final_outputs, layer_traces)` where `layer_traces[l][t]` stores only the
-    /// compact quantized `StepTrace` needed by Phase 5 (never saving intermediate `x_t`).
+    /// Runs a full sequence `xs` (`T x d`) through all `L` reversible layers on the
+    /// single-thread CPU backend.
     pub fn forward_sequence(
         &self,
         xs: &[Vec<f32>],
         tokens: &[ResolvedToken],
+    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<StepTrace>>)> {
+        self.forward_sequence_with_backend(xs, tokens, &CpuBackend::single_thread())
+    }
+
+    /// Runs a full sequence `xs` (`T x d`) through all `L` reversible layers dispatching
+    /// matrix operations through `backend` (CPU, iGPU, or GPU).
+    ///
+    /// Returns `(final_outputs, layer_traces)` where `layer_traces[l][t]` stores only the
+    /// compact quantized `StepTrace` needed by Phase 5 (never saving intermediate `x_t`).
+    pub fn forward_sequence_with_backend(
+        &self,
+        xs: &[Vec<f32>],
+        tokens: &[ResolvedToken],
+        backend: &dyn ComputeBackend,
     ) -> Result<(Vec<Vec<f32>>, Vec<Vec<StepTrace>>)> {
         if xs.is_empty() || tokens.is_empty() {
             return Err(AxonError::new(ErrorCode::EmptyInput));
@@ -91,7 +104,13 @@ impl LayerStack {
             let mut traces = Vec::with_capacity(seq_len);
 
             for (x_t, tok) in current.iter().zip(tokens.iter()) {
-                let (y_t, trace) = layer.forward_token(x_t, &tok.coord, &mut state, self.lambda)?;
+                let (y_t, trace) = layer.forward_token_with_backend(
+                    x_t,
+                    &tok.coord,
+                    &mut state,
+                    self.lambda,
+                    backend,
+                )?;
                 next.push(y_t);
                 traces.push(trace);
             }

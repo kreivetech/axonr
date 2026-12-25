@@ -3,24 +3,42 @@
 //!
 //! Implements Sections 5.2 and 5.3 of the `axonr` mathematical specification.
 
+use crate::backend::{ComputeBackend, CpuBackend};
 use crate::error::{AxonError, ErrorCode, Result};
 use crate::layer::{LayerGrads, LayerStack, ReversibleLayer, SlotUpdateKind, StepTrace};
 use crate::tensor::{dequantize_i8, dequantize_slice_i8};
 
-/// Runs exact backward propagation through all `L` reversible layers in `stack`.
-///
-/// Reconstructs each layer's inputs `x_t` from `final_ys` and quantized `ctx_i8`
-/// without reading saved intermediate `x_t` activations, and propagates gradients
-/// through the full sequence `T` using only `1 + K_max` L1-sized accumulators.
-///
-/// Returns `(d_xs_input, layer_grads)` where `d_xs_input` feeds Phase 2 zero-activation
-/// backward and `layer_grads[l]` holds parameter gradients for layer `l`.
+/// Runs exact backward propagation through all `L` reversible layers in `stack` on CPU.
 pub fn backward_stack(
     stack: &LayerStack,
     final_ys: &[Vec<f32>],
     d_ys: &[Vec<f32>],
     layer_traces: &[Vec<StepTrace>],
     k_max: usize,
+) -> Result<(Vec<Vec<f32>>, Vec<LayerGrads>)> {
+    backward_stack_with_backend(
+        stack,
+        final_ys,
+        d_ys,
+        layer_traces,
+        k_max,
+        &CpuBackend::single_thread(),
+    )
+}
+
+/// Runs exact backward propagation through all `L` reversible layers dispatching matrix
+/// operations through `backend` (CPU, iGPU, or GPU).
+///
+/// Reconstructs each layer's inputs `x_t` from `final_ys` and quantized `ctx_i8`
+/// without reading saved intermediate `x_t` activations, and propagates gradients
+/// through the full sequence `T` using only `1 + K_max` L1-sized accumulators.
+pub fn backward_stack_with_backend(
+    stack: &LayerStack,
+    final_ys: &[Vec<f32>],
+    d_ys: &[Vec<f32>],
+    layer_traces: &[Vec<StepTrace>],
+    k_max: usize,
+    backend: &dyn ComputeBackend,
 ) -> Result<(Vec<Vec<f32>>, Vec<LayerGrads>)> {
     let num_layers = stack.layers().len();
     if final_ys.is_empty() || d_ys.len() != final_ys.len() || layer_traces.len() != num_layers {
@@ -39,7 +57,7 @@ pub fn backward_stack(
         }
 
         let (prev_xs, prev_dys, grads) =
-            backward_single_layer(layer, &curr_ys, &curr_dys, traces, k_max)?;
+            backward_single_layer(layer, &curr_ys, &curr_dys, traces, k_max, backend)?;
 
         validate_layer_grads_finite(&grads)?;
         all_grads[l] = Some(grads);
@@ -62,6 +80,7 @@ fn backward_single_layer(
     dys: &[Vec<f32>],
     traces: &[StepTrace],
     k_max: usize,
+    backend: &dyn ComputeBackend,
 ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>, LayerGrads)> {
     let seq_len = ys.len();
     let half_dim = layer.half_dim();
@@ -88,7 +107,7 @@ fn backward_single_layer(
             return Err(AxonError::new(ErrorCode::DimensionMismatch));
         }
 
-        let (x_t, z_t) = layer.reverse_token(y_t, &trace.ctx_i8)?;
+        let (x_t, z_t) = layer.reverse_token_with_backend(y_t, &trace.ctx_i8, backend)?;
         dequantize_slice_i8(&trace.ctx_i8, &mut ctx_hat)?;
 
         reverse_state_write(
@@ -106,13 +125,14 @@ fn backward_single_layer(
         let (dy1, dy2) = dy_t.split_at(half_dim);
         let (_, x2) = x_t.split_at(half_dim);
 
-        let d_y1_from_g = layer.backward_g(y1, dy2, &mut grads)?;
+        let d_y1_from_g = layer.backward_g_with_backend(y1, dy2, &mut grads, backend)?;
         for j in 0..half_dim {
             tilde_dy1[j] = dy1[j] + d_y1_from_g[j];
             df_total[j] = tilde_dy1[j] + d_z_from_g[j] + d_z_from_m[j];
         }
 
-        let (d_x2_from_f, d_ctx) = layer.backward_f(x2, &ctx_hat, &df_total, &mut grads)?;
+        let (d_x2_from_f, d_ctx) =
+            layer.backward_f_with_backend(x2, &ctx_hat, &df_total, &mut grads, backend)?;
         reverse_context_read(trace, &d_ctx, &mut d_g, &mut d_slots)?;
 
         let mut dx_t = Vec::with_capacity(model_dim);

@@ -5,6 +5,7 @@
 pub mod backward;
 pub mod optimizer;
 
+use crate::backend::{ActiveBackend, ComputeBackend, CpuBackend, GpuBackend};
 use crate::config::{ModelConfig, TrainConfig};
 use crate::error::{AxonError, ErrorCode, Result};
 use crate::head::{DecodedPrediction, HeadGrads, HeadPrediction, OutputHead};
@@ -12,7 +13,7 @@ use crate::layer::LayerStack;
 use crate::tensor::InitialTensorEncoder;
 use crate::tokenizer::{Lexicon, ResolvedToken};
 
-pub use backward::backward_stack;
+pub use backward::{backward_stack, backward_stack_with_backend};
 pub use optimizer::{FactoredMatrixState, FactoredOptimizer, VectorRmsState};
 
 /// End-to-end `axonr` neural model combining Phases 2, 3, and 4.
@@ -74,27 +75,49 @@ impl AxonModel {
         mod_params + self.stack.total_param_count() + self.head.projection().param_count()
     }
 
-    /// Runs inference over `tokens` and predicts the 65-D coordinate of the next token.
+    /// Runs inference over `tokens` on the default CPU backend and predicts the next token.
     pub fn predict_next(&mut self, tokens: &[ResolvedToken]) -> Result<HeadPrediction> {
+        self.predict_next_with_backend(tokens, &CpuBackend::single_thread())
+    }
+
+    /// Runs inference over `tokens` dispatching through `backend` (CPU, iGPU, or GPU).
+    pub fn predict_next_with_backend(
+        &mut self,
+        tokens: &[ResolvedToken],
+        backend: &dyn ComputeBackend,
+    ) -> Result<HeadPrediction> {
         if tokens.is_empty() {
             return Err(AxonError::new(ErrorCode::EmptyInput));
         }
         let xs = self.encoder.encode_sequence(tokens)?;
-        let (ys, _) = self.stack.forward_sequence(&xs, tokens)?;
+        let (ys, _) = self
+            .stack
+            .forward_sequence_with_backend(&xs, tokens, backend)?;
         let last_y = ys
             .last()
             .ok_or_else(|| AxonError::new(ErrorCode::EmptyInput))?;
-        self.head.forward(last_y)
+        self.head.forward_with_backend(last_y, backend)
     }
 
-    /// Runs inference over `tokens` and decodes the next token directly into `target_lang`.
+    /// Runs inference over `tokens` on CPU and decodes the next token into `target_lang`.
     pub fn decode_next(
         &mut self,
         tokens: &[ResolvedToken],
         lexicon: &Lexicon,
         target_lang: &str,
     ) -> Result<DecodedPrediction> {
-        let pred = self.predict_next(tokens)?;
+        self.decode_next_with_backend(tokens, lexicon, target_lang, &CpuBackend::single_thread())
+    }
+
+    /// Runs inference over `tokens` through `backend` and decodes directly into `target_lang`.
+    pub fn decode_next_with_backend(
+        &mut self,
+        tokens: &[ResolvedToken],
+        lexicon: &Lexicon,
+        target_lang: &str,
+        backend: &dyn ComputeBackend,
+    ) -> Result<DecodedPrediction> {
+        let pred = self.predict_next_with_backend(tokens, backend)?;
         self.head.decode(&pred, lexicon, target_lang)
     }
 }
@@ -116,17 +139,35 @@ pub struct TrainStepReport {
     pub active_subcategories: usize,
 }
 
-/// Phase 5 training loop orchestrator owning the [`FactoredOptimizer`].
+/// Phase 5 training loop orchestrator owning the [`FactoredOptimizer`] and active
+/// [`ActiveBackend`] (CPU, iGPU, or GPU).
 #[derive(Debug, Clone)]
 pub struct Trainer {
     optimizer: FactoredOptimizer,
+    backend: ActiveBackend,
 }
 
 impl Trainer {
-    /// Creates a new [`Trainer`] configured for `model_cfg` and `train_cfg`.
+    /// Creates a [`Trainer`] that automatically selects a hardware iGPU/GPU via `wgpu`
+    /// when `features = ["igpu"]` is active and an adapter is available, otherwise falling
+    /// back to a [`CpuBackend`] capped at `train_cfg.max_threads`.
     pub fn new(model_cfg: &ModelConfig, train_cfg: TrainConfig) -> Result<Self> {
+        let threads = train_cfg.max_threads;
+        let backend = match GpuBackend::global() {
+            Some(gpu) => ActiveBackend::Gpu(gpu),
+            None => ActiveBackend::Cpu(CpuBackend::new(threads)),
+        };
+        Self::with_backend(model_cfg, train_cfg, backend)
+    }
+
+    /// Creates a [`Trainer`] bound explicitly to the caller-chosen [`ActiveBackend`].
+    pub fn with_backend(
+        model_cfg: &ModelConfig,
+        train_cfg: TrainConfig,
+        backend: ActiveBackend,
+    ) -> Result<Self> {
         let optimizer = FactoredOptimizer::new(model_cfg, train_cfg)?;
-        Ok(Self { optimizer })
+        Ok(Self { optimizer, backend })
     }
 
     /// Returns a read-only reference to the underlying [`FactoredOptimizer`].
@@ -134,13 +175,13 @@ impl Trainer {
         &self.optimizer
     }
 
-    /// Executes one full next-token training step over `tokens` (`len >= 2`):
-    /// 1. Phase 2 dynamic tensor encoding (`encode_sequence`)
-    /// 2. Phase 3 reversible forward stack (`forward_sequence`)
-    /// 3. Phase 4 65-D output projection and Squared Hinge + Huber loss for `t = 0..T-1`
-    /// 4. Phase 5 exact layer reversal + full-sequence linear reverse scan (`backward_stack`)
-    /// 5. Phase 2 zero-activation sparse backward (`backward_sequence`)
-    /// 6. Factored `O(m + n)` and Active-Only parameter update.
+    /// Returns the active [`ActiveBackend`] used to execute training steps.
+    pub fn backend(&self) -> &ActiveBackend {
+        &self.backend
+    }
+
+    /// Executes one full next-token training step over `tokens` (`len >= 2`) dispatched
+    /// through the active [`ActiveBackend`] (CPU, iGPU, or GPU).
     pub fn train_step(
         &mut self,
         model: &mut AxonModel,
@@ -156,7 +197,10 @@ impl Trainer {
         let dim = model.config.model_dim();
 
         let xs = model.encoder.encode_sequence(tokens)?;
-        let (final_ys, traces) = model.stack.forward_sequence(&xs, tokens)?;
+        let (final_ys, traces) =
+            model
+                .stack
+                .forward_sequence_with_backend(&xs, tokens, &self.backend)?;
 
         let mut head_grads = HeadGrads::zeros(dim);
         let mut d_ys = vec![vec![0.0f32; dim]; seq_len];
@@ -166,10 +210,12 @@ impl Trainer {
 
         for t in 0..pred_count {
             let target = &tokens[t + 1].coord;
-            let (loss_out, mut dy_t) =
-                model
-                    .head
-                    .loss_and_backward(&final_ys[t], target, &mut head_grads)?;
+            let (loss_out, mut dy_t) = model.head.loss_and_backward_with_backend(
+                &final_ys[t],
+                target,
+                &mut head_grads,
+                &self.backend,
+            )?;
             total_loss += loss_out.total;
             total_bit_loss += loss_out.bit_loss;
             total_r_loss += loss_out.r_loss;
@@ -181,12 +227,13 @@ impl Trainer {
 
         scale_head_grads(&mut head_grads, inv_n);
 
-        let (d_xs, layer_grads) = backward_stack(
+        let (d_xs, layer_grads) = backward_stack_with_backend(
             &model.stack,
             &final_ys,
             &d_ys,
             &traces,
             model.config.k_max,
+            &self.backend,
         )?;
 
         let mod_grads = model.encoder.backward_sequence(tokens, &d_xs)?;
