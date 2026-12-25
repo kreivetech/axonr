@@ -155,7 +155,7 @@ fn load_language_file(lex: &mut Lexicon, lang: &str, path: &Path) -> Result<()> 
             return Err(AxonError::new(ErrorCode::LexiconParseFailed));
         }
 
-        let term = cols[0].trim();
+        let term = unescape_tsv_term(cols[0].trim());
         let cat_name = cols[1].trim();
         let sub_name = cols[2].trim();
         let coord_r = cols[3]
@@ -166,11 +166,14 @@ fn load_language_file(lex: &mut Lexicon, lang: &str, path: &Path) -> Result<()> 
             .trim()
             .parse::<f32>()
             .map_err(|_| AxonError::new(ErrorCode::LexiconParseFailed))?;
-        let en_anchor = cols
+        let anchor_owned = cols
             .get(5)
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-            .or(if lang == "en" { Some(term) } else { None });
+            .map(unescape_tsv_term);
+        let en_anchor = anchor_owned
+            .as_deref()
+            .or(if lang == "en" { Some(term.as_str()) } else { None });
 
         let cat_id = lex.get_or_create_category(cat_name)?;
         let default_mask = deterministic_subcategory_mask(cat_name, sub_name);
@@ -187,10 +190,10 @@ fn load_language_file(lex: &mut Lexicon, lang: &str, path: &Path) -> Result<()> 
 
         // Avoid duplicating identical pre-loaded default symbol entries on reload.
         let already_exact = lex
-            .lookup_exact(lang, term)
+            .lookup_exact(lang, &term)
             .is_some_and(|list| list.iter().any(|s| s.coord == coord));
         if !already_exact {
-            lex.insert_entry(lang, term, cand, en_anchor)?;
+            lex.insert_entry(lang, &term, cand, en_anchor)?;
         }
     }
     Ok(())
@@ -262,7 +265,12 @@ fn write_language_file(lex: &Lexicon, lang: &str, path: &Path) -> Result<()> {
                 writeln!(
                     writer,
                     "{}\t{}\t{}\t{:.6}\t{:.6}\t{}",
-                    term, cat_name, sub_name, cand.coord.coord, cand.prior, anchor
+                    escape_tsv_term(term),
+                    cat_name,
+                    sub_name,
+                    cand.coord.coord,
+                    cand.prior,
+                    escape_tsv_term(anchor)
                 )
                 .map_err(|_| AxonError::new(ErrorCode::LexiconIoFailed))?;
             }
@@ -286,4 +294,46 @@ fn parse_hex_mask(raw: &str) -> Result<u64> {
 /// when a `<lang>.tsv` file omits an explicit `subcategories.tsv` definition.
 fn deterministic_subcategory_mask(cat: &str, sub: &str) -> u64 {
     balanced_subcategory_mask(cat, sub)
+}
+
+/// Escapes whitespace and backslash characters for lossless TSV persistence
+/// (`" "` -> `\s`, `"\t"` -> `\t`, `"\n"` -> `\n`, `"\\"` -> `\\`).
+fn escape_tsv_term(term: &str) -> String {
+    let mut out = String::with_capacity(term.len());
+    for ch in term.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            ' ' => out.push_str("\\s"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Unescapes TSV-encoded terms while remaining backward-compatible with raw `\` entries.
+fn unescape_tsv_term(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('s') => out.push(' '),
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }

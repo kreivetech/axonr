@@ -104,6 +104,20 @@ impl ModulationGrads {
         }
 
         synthesize_base_into(sense, base_buf)?;
+        self.accumulate_token_from_base(sense, base_buf, dx)
+    }
+
+    /// Accumulates `d_gamma[c] += dx * h` and `d_beta[s] += dx` directly from a pre-synthesized
+    /// cached base tensor `base` (`h_t`), avoiding redundant Chebyshev recomputation.
+    pub fn accumulate_token_from_base(
+        &mut self,
+        sense: &SenseCoord,
+        base: &[f32],
+        dx: &[f32],
+    ) -> Result<()> {
+        if dx.len() != self.dim || base.len() != self.dim {
+            return Err(AxonError::new(ErrorCode::DimensionMismatch));
+        }
 
         let g_row = self
             .d_gamma
@@ -115,7 +129,7 @@ impl ModulationGrads {
             .or_insert_with(|| vec![0.0f32; self.dim]);
 
         for j in 0..self.dim {
-            g_row[j] += dx[j] * base_buf[j];
+            g_row[j] += dx[j] * base[j];
             b_row[j] += dx[j];
         }
 
@@ -276,6 +290,28 @@ impl AffineModulation {
     ) -> Result<()> {
         self.ensure_capacity(sense.category, sense.subcategory);
         self.forward_read_only(sense, base_buf, out)
+    }
+
+    /// Computes `x_t = gamma[c_t] * base + beta[s_t]` directly from a cached `h_t` slice,
+    /// automatically growing dynamic tables when needed and skipping `synthesize_base_into`.
+    pub fn forward_from_base(
+        &mut self,
+        sense: &SenseCoord,
+        base: &[f32],
+        out: &mut [f32],
+    ) -> Result<()> {
+        if base.len() != self.dim || out.len() != self.dim {
+            return Err(AxonError::new(ErrorCode::DimensionMismatch));
+        }
+        self.ensure_capacity(sense.category, sense.subcategory);
+        let gamma = self.gamma_row(sense.category)?;
+        let beta = self.beta_row(sense.subcategory)?;
+
+        for j in 0..self.dim {
+            out[j] = gamma[j] * base[j] + beta[j];
+        }
+
+        Ok(())
     }
 
     /// Computes `x_t = gamma[c_t] * h_t + beta[s_t]` without mutating table sizes.

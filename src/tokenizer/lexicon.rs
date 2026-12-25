@@ -72,8 +72,8 @@ impl Lexicon {
         save_lexicon_dir(self, dir.as_ref())
     }
 
-    /// Creates a lexicon pre-populated with standard punctuation and operator symbols
-    /// registered in the canonical `"en"` dictionary under the `"symbol"` category.
+    /// Creates a lexicon pre-populated with standard punctuation, operator, and whitespace
+    /// symbols registered in the canonical `"en"` dictionary under the `"symbol"` category.
     ///
     /// Each symbol group receives a balanced 32-of-64 bitmask (16 shared `"symbol"`
     /// category bits + 16 group-specific bits) so symbols never introduce popcount bias.
@@ -81,7 +81,7 @@ impl Lexicon {
         let mut lex = Self::new();
         let sym_cat = lex.get_or_create_category("symbol")?;
 
-        let groups: [(&str, &[&str]); 4] = [
+        let groups: [(&str, &[&str]); 5] = [
             ("connector", &["_", "-", ".", ":", ";", ","]),
             (
                 "operator",
@@ -89,6 +89,7 @@ impl Lexicon {
             ),
             ("delimiter", &["(", ")", "[", "]", "{", "}", "\"", "'"]),
             ("sigil", &["?", "@", "#", "$", "~", "\\"]),
+            ("whitespace", &[" ", "\n", "\t"]),
         ];
 
         for (sub_name, symbols) in groups {
@@ -103,6 +104,29 @@ impl Lexicon {
         }
 
         Ok(lex)
+    }
+
+    /// Ensures `" "`, `"\n"`, and `"\t"` exist in the `"en"` dictionary under
+    /// `"symbol"` / `"whitespace"` with a balanced 32-of-64 bitmask.
+    pub fn ensure_whitespace_symbols(&mut self) -> Result<()> {
+        let sym_cat = self.get_or_create_category("symbol")?;
+        let mask = balanced_subcategory_mask("symbol", "whitespace");
+        let sub_id = self.get_or_create_subcategory(sym_cat, "whitespace", mask)?;
+        let sub_mask = self
+            .subcategory_meta(sub_id)
+            .map(|m| m.bitmask)
+            .unwrap_or(mask);
+
+        let ws_terms = [" ", "\n", "\t"];
+        let denom = ws_terms.len() as f32 + 1.0;
+        for (idx, sym) in ws_terms.iter().enumerate() {
+            if self.lookup_exact("en", sym).is_none() {
+                let r = (idx as f32 + 1.0) / denom;
+                let coord = SenseCoord::new(sym_cat, sub_id, r, sub_mask)?;
+                self.insert_entry("en", sym, SenseCandidate::new(coord, 1.0)?, Some(sym))?;
+            }
+        }
+        Ok(())
     }
 
     /// Returns the current number of macro categories `|C|`.

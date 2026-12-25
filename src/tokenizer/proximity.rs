@@ -178,18 +178,66 @@ fn search_lang_morphology(
         return;
     };
 
-    for (cand_term, senses) in entries {
-        if !is_close_root_match(key, cand_term) {
-            continue;
+    // O(1) direct root/stem probes instead of an O(|D|) linear scan over the entire lexicon.
+    let chars: Vec<char> = key.chars().collect();
+    let len = chars.len();
+    if len < 4 {
+        return;
+    }
+
+    let mut consider = |cand_term: &str| {
+        if let Some(senses) = entries.get(cand_term) {
+            let sim = orthographic_similarity(key, cand_term);
+            let replace = match best {
+                Some((best_sim, _)) => sim > *best_sim,
+                None => true,
+            };
+            if replace {
+                *best = Some((sim, apply_variation_shift(senses, key, cand_term)));
+            }
         }
-        let sim = orthographic_similarity(key, cand_term);
-        let replace = match best {
-            Some((best_sim, _)) => sim > *best_sim,
-            None => true,
-        };
-        if replace {
-            *best = Some((sim, apply_variation_shift(senses, key, cand_term)));
+    };
+
+    // 1. Direct prefix stripping (1..=4 chars, e.g., "breaking" -> "break", "hills" -> "hill")
+    for drop in 1..=4usize {
+        if len > drop && (len - drop) >= 3 {
+            let prefix: String = chars[..(len - drop)].iter().collect();
+            consider(&prefix);
         }
+    }
+
+    // 2. Common English spelling-change stems (O(1) probes)
+    if let Some(stem) = key.strip_suffix("ies").or_else(|| key.strip_suffix("ied"))
+        && stem.chars().count() >= 2
+    {
+        let mut root = String::with_capacity(stem.len() + 1);
+        root.push_str(stem);
+        root.push('y');
+        consider(&root);
+    }
+
+    if let Some(stem) = key.strip_suffix("ing").or_else(|| key.strip_suffix("ed"))
+        && stem.chars().count() >= 2
+    {
+        // Dropped silent 'e': "making" -> "make", "decided" -> "decide"
+        let mut with_e = String::with_capacity(stem.len() + 1);
+        with_e.push_str(stem);
+        with_e.push('e');
+        consider(&with_e);
+
+        // Doubled final consonant: "running" -> "run", "stopped" -> "stop"
+        let stem_chars: Vec<char> = stem.chars().collect();
+        let slen = stem_chars.len();
+        if slen >= 3 && stem_chars[slen - 1] == stem_chars[slen - 2] {
+            let undoubled: String = stem_chars[..(slen - 1)].iter().collect();
+            consider(&undoubled);
+        }
+    }
+
+    if let Some(stem) = key.strip_suffix("es")
+        && stem.chars().count() >= 2
+    {
+        consider(stem);
     }
 }
 
@@ -257,17 +305,6 @@ fn evaluate_candidate(
     }
 }
 
-/// Detects natural morphological prefix proximity (e.g., `"break"` and `"breaking"`).
-fn is_inflection_prefix(query: &str, root: &str) -> bool {
-    let q_len = query.chars().count();
-    let r_len = root.chars().count();
-    r_len >= 3 && q_len > r_len && q_len <= r_len + 4 && query.starts_with(root)
-}
-
-fn is_close_root_match(query: &str, candidate: &str) -> bool {
-    is_inflection_prefix(query, candidate) || is_inflection_prefix(candidate, query)
-}
-
 /// Keeps the same category and subcategory for a near variation while applying a small
 /// deterministic offset on `r` so `"break"` and `"breaking"` stay close yet distinct.
 fn apply_variation_shift(
@@ -312,6 +349,16 @@ fn try_compose_from_components(
     while pos < n {
         let mut matched: Option<(usize, SenseCoord)> = None;
         for end in (pos + 1..=n).rev() {
+            // Prevent false 1-letter alphabetic slices inside contiguous words
+            // (e.g. "tom" -> "to" + "m"), while still allowing 1-char symbols/digits
+            // and isolated 1-letter identifiers next to symbols (e.g. "a_b").
+            if end - pos == 1 && chars[pos].is_alphabetic() {
+                let left_alpha = pos > 0 && chars[pos - 1].is_alphabetic();
+                let right_alpha = end < n && chars[end].is_alphabetic();
+                if left_alpha || right_alpha {
+                    continue;
+                }
+            }
             let slice: String = chars[pos..end].iter().collect();
             if let Some(senses) = lookup_with_en_fallback(lexicon, lang, &slice)
                 && let Some(primary) = primary_sense(senses)

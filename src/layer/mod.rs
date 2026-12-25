@@ -86,6 +86,43 @@ impl LayerStack {
         (1 + self.k_max) * self.half_dim
     }
 
+    /// Allocates one fixed-size [`LayerState`] per layer (`L` states total) for `O(1)`
+    /// incremental token-by-token inference with zero growing KV cache.
+    pub fn new_states(&self) -> Result<Vec<LayerState>> {
+        let mut states = Vec::with_capacity(self.layers.len());
+        for _ in 0..self.layers.len() {
+            states.push(LayerState::new(self.half_dim, self.k_max, self.energy_decay)?);
+        }
+        Ok(states)
+    }
+
+    /// Advances a single token `x_t` through all `L` reversible layers in `O(1)` time and
+    /// `O(1)` memory, updating `states[0..L]` in place.
+    pub fn forward_token_with_states(
+        &self,
+        x_t: &[f32],
+        coord: &crate::tokenizer::SenseCoord,
+        states: &mut [LayerState],
+        backend: &dyn ComputeBackend,
+    ) -> Result<Vec<f32>> {
+        if states.len() != self.layers.len() {
+            return Err(AxonError::new(ErrorCode::DimensionMismatch));
+        }
+
+        let mut current = x_t.to_vec();
+        for (layer, state) in self.layers.iter().zip(states.iter_mut()) {
+            let (y_t, _) = layer.forward_token_with_backend(
+                &current,
+                coord,
+                state,
+                self.lambda,
+                backend,
+            )?;
+            current = y_t;
+        }
+        Ok(current)
+    }
+
     /// Runs a full sequence `xs` (`T x d`) through all `L` reversible layers on the
     /// single-thread CPU backend.
     pub fn forward_sequence(

@@ -14,7 +14,7 @@ use crate::error::{AxonError, ErrorCode, Result};
 use crate::head::{
     DecodeOptions, DecodedPrediction, HeadGrads, HeadPrediction, OutputHead,
 };
-use crate::layer::{LayerGrads, LayerStack};
+use crate::layer::{LayerGrads, LayerStack, LayerState};
 use crate::tensor::{InitialTensorEncoder, ModulationGrads};
 use crate::tokenizer::{Lexicon, ResolvedToken};
 
@@ -24,6 +24,32 @@ pub use checkpoint::{
     save_model_bundle,
 };
 pub use optimizer::{FactoredMatrixState, FactoredOptimizer, VectorRmsState, algebraic_lr};
+
+/// Fixed-size `O(1)` incremental inference session holding one [`LayerState`] per layer
+/// (`~5 KB` total for the default 12-layer architecture) with zero growing KV cache.
+///
+/// Allows generating tokens one step at a time without recomputing previous prompt or
+/// generated tokens, while reusing Phase 1 and Phase 2 caches for whitespace and punctuation.
+#[derive(Debug, Clone)]
+pub struct GenerationSession {
+    states: Vec<LayerState>,
+    steps_processed: usize,
+}
+
+impl GenerationSession {
+    /// Returns the total number of tokens fed into this session so far.
+    pub const fn steps_processed(&self) -> usize {
+        self.steps_processed
+    }
+
+    /// Resets all layer states to zero so the session can be reused without reallocating.
+    pub fn reset(&mut self) {
+        for state in &mut self.states {
+            state.reset();
+        }
+        self.steps_processed = 0;
+    }
+}
 
 /// End-to-end `axonr` neural model combining Phases 2, 3, and 4.
 #[derive(Debug, Clone)]
@@ -200,6 +226,70 @@ impl AxonModel {
         let pred = self.predict_next_with_backend(tokens, backend)?;
         self.head
             .decode_with_options(&pred, lexicon, target_lang, recent_terms, options)
+    }
+
+    /// Starts a new fixed-memory `O(1)` [`GenerationSession`] for incremental generation
+    /// with zero growing KV cache.
+    pub fn start_session(&self) -> Result<GenerationSession> {
+        Ok(GenerationSession {
+            states: self.stack.new_states()?,
+            steps_processed: 0,
+        })
+    }
+
+    /// Advances `session` by a single `token` on CPU in `O(1)` time (using Phase 2's `h_t`
+    /// pointer cache) and returns the next-token 65-D [`HeadPrediction`].
+    pub fn step_session(
+        &mut self,
+        session: &mut GenerationSession,
+        token: &ResolvedToken,
+    ) -> Result<HeadPrediction> {
+        self.step_session_with_backend(session, token, &CpuBackend::single_thread())
+    }
+
+    /// Advances `session` by a single `token` dispatching through `backend` in `O(1)` time.
+    pub fn step_session_with_backend(
+        &mut self,
+        session: &mut GenerationSession,
+        token: &ResolvedToken,
+        backend: &dyn ComputeBackend,
+    ) -> Result<HeadPrediction> {
+        let x_t = self.encoder.encode_token(token)?;
+        let y_t = self.stack.forward_token_with_states(
+            &x_t,
+            &token.coord,
+            &mut session.states,
+            backend,
+        )?;
+        session.steps_processed += 1;
+        self.head.forward_with_backend(&y_t, backend)
+    }
+
+    /// Feeds an entire prompt sequence once into `session`, leaving it ready for `O(1)`
+    /// single-token continuation steps, and returns the prediction after the final prompt token.
+    pub fn feed_prompt_session(
+        &mut self,
+        session: &mut GenerationSession,
+        tokens: &[ResolvedToken],
+    ) -> Result<HeadPrediction> {
+        self.feed_prompt_session_with_backend(session, tokens, &CpuBackend::single_thread())
+    }
+
+    /// Feeds a prompt sequence into `session` through `backend` and returns the final prediction.
+    pub fn feed_prompt_session_with_backend(
+        &mut self,
+        session: &mut GenerationSession,
+        tokens: &[ResolvedToken],
+        backend: &dyn ComputeBackend,
+    ) -> Result<HeadPrediction> {
+        if tokens.is_empty() {
+            return Err(AxonError::new(ErrorCode::EmptyInput));
+        }
+        let mut last_pred = None;
+        for tok in tokens {
+            last_pred = Some(self.step_session_with_backend(session, tok, backend)?);
+        }
+        last_pred.ok_or_else(|| AxonError::new(ErrorCode::EmptyInput))
     }
 }
 

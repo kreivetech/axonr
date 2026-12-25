@@ -266,8 +266,9 @@ fn lexicon_load_dir_supports_minimal_single_tsv_and_sanitizes_errors() {
 fn balanced_default_symbols_and_composites_never_saturate_popcount() {
     let mut lex = Lexicon::with_default_symbols().expect("default symbols");
 
-    // All built-in symbol subcategories must have exact 32-of-64 balance and share 16 category bits
-    assert_eq!(lex.subcategory_count(), 4);
+    // All built-in symbol subcategories (connector, operator, delimiter, sigil, whitespace)
+    // must have exact 32-of-64 balance and share 16 category bits
+    assert_eq!(lex.subcategory_count(), 5);
     let sym_lo = lex.subcategories()[0].bitmask & 0xFFFF_FFFF;
     assert_eq!(sym_lo.count_ones(), 16);
     for sub in lex.subcategories() {
@@ -315,4 +316,78 @@ fn balanced_default_symbols_and_composites_never_saturate_popcount() {
     assert!(prox_num > 0.3);
     assert!(prox_num > prox_minus);
     assert!(prox_minus > 0.15);
+
+    // Single-letter alphabetic pieces inside contiguous words must NOT trigger false composition
+    // (e.g. "tom" must not falsely decompose into "to" + "m").
+    let mut lex2 = Lexicon::with_default_symbols().expect("symbols");
+    let c_fn = lex2.get_or_create_category("function").expect("fn");
+    let s_fn = lex2
+        .get_or_create_subcategory(c_fn, "prep", 0xAAAA_AAAA_5555_5555)
+        .expect("s_fn");
+    let c_to = SenseCoord::new(c_fn, s_fn, 0.2, 0xAAAA_AAAA_5555_5555).expect("to");
+    let c_m = SenseCoord::new(c_fn, s_fn, 0.8, 0xAAAA_AAAA_5555_5555).expect("m");
+    lex2.insert_entry("en", "to", SenseCandidate::new(c_to, 1.0).expect("s"), Some("to"))
+        .expect("ins to");
+    lex2.insert_entry("en", "m", SenseCandidate::new(c_m, 1.0).expect("s"), Some("m"))
+        .expect("ins m");
+
+    let mut tok2 = HybridTokenizer::new(lex2, &cfg, DEFAULT_SIMILARITY_THRESHOLD).expect("tok2");
+    let tom = tok2.tokenize("en", "tom").expect("tom");
+    let tom_sub = tok2
+        .lexicon()
+        .subcategory_meta(tom[0].coord.subcategory)
+        .expect("meta");
+    assert!(
+        !tom_sub.name.starts_with("comp:"),
+        "expected 'tom' not to falsely compose from 'to' + 'm', got {}",
+        tom_sub.name
+    );
+}
+
+#[test]
+fn whitespace_tokens_punctuation_splitting_and_fast_caches_work_end_to_end() {
+    let mut tok = build_multilingual_tokenizer()
+        .with_whitespace_tokens(true)
+        .expect("ws mode");
+
+    // Direct O(1) ASCII pointer cache for space, newline, tab, and punctuation
+    let sp = tok.fast_ascii_token(' ').expect("cached space");
+    let nl = tok.fast_ascii_token('\n').expect("cached newline");
+    let dot = tok.fast_ascii_token('.').expect("cached dot");
+    assert_eq!(sp.coord.bitmask.count_ones(), 32);
+    assert_eq!(nl.coord.bitmask.count_ones(), 32);
+    assert_eq!(dot.coord.bitmask.count_ones(), 32);
+    assert_eq!(sp.coord.subcategory, nl.coord.subcategory);
+    assert_ne!(sp.coord.coord, nl.coord.coord);
+
+    // Outer punctuation splits cleanly while whitespace tokens are emitted via direct pointers
+    let seq = tok.tokenize("en", "water.\nbreak").expect("tokenize ws");
+    assert_eq!(seq.len(), 4); // water, ., \n, break
+    assert_eq!(seq[1], dot);
+    assert_eq!(seq[2], nl);
+
+    // Polysemy disambiguation remains accurate even with spaces between words
+    let fin_ws = tok.tokenize("pt", "banco pagar conta").expect("fin ws");
+    let fur_ws = tok.tokenize("pt", "sentar banco praça").expect("fur ws");
+    assert_eq!(fin_ws.len(), 5); // banco, " ", pagar, " ", conta
+    assert_eq!(fin_ws[1], sp);
+    assert_eq!(
+        tok.lexicon().translate_to_en("banco", fin_ws[0].coord.subcategory),
+        Some("bank")
+    );
+    assert_eq!(
+        tok.lexicon().translate_to_en("banco", fur_ws[2].coord.subcategory),
+        Some("bench")
+    );
+
+    // TSV save/load round-trip preserves space, newline, tab, and backslash losslessly
+    let dir = std::env::temp_dir().join(format!("axonr_ws_rt_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    tok.lexicon().save_dir(&dir).expect("save_dir");
+    let reloaded_lex = Lexicon::load_dir_exact(&dir).expect("load_dir_exact");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(reloaded_lex.lookup_exact("en", " ").is_some());
+    assert!(reloaded_lex.lookup_exact("en", "\n").is_some());
+    assert!(reloaded_lex.lookup_exact("en", "\t").is_some());
+    assert!(reloaded_lex.lookup_exact("en", "\\").is_some());
 }

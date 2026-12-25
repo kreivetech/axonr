@@ -419,3 +419,57 @@ fn train_batch_lr_control_and_algebraic_schedule_work_cleanly() {
     assert!(last.mean_loss < first.mean_loss * 0.35);
     assert!((trainer.learning_rate() - algebraic_lr(2e-2, 2e-3, 39, 5, 0.02)).abs() < 1e-7);
 }
+
+#[test]
+fn incremental_generation_session_matches_full_sequence_predict_next_exactly() {
+    let model_cfg = ModelConfig {
+        num_layers: 3,
+        rank: 8,
+        k_max: 6,
+        ..ModelConfig::default()
+    };
+    let lex = build_training_lexicon();
+    let mut tok = HybridTokenizer::new(lex, &model_cfg, DEFAULT_SIMILARITY_THRESHOLD)
+        .expect("tok")
+        .with_whitespace_tokens(true)
+        .expect("ws");
+    let tokens = tok
+        .tokenize("en", "cat drinks water.\ncat drinks")
+        .expect("tokens");
+    assert!(tokens.len() >= 8);
+
+    let mut model = AxonModel::new(
+        model_cfg,
+        tok.lexicon().category_count(),
+        tok.lexicon().subcategory_count(),
+        4242,
+    )
+    .expect("model");
+
+    // Full-sequence reference prediction
+    let pred_full = model.predict_next(&tokens).expect("full");
+
+    // Incremental O(1) session: feed prompt prefix, then step remaining tokens one by one
+    let split = tokens.len() - 3;
+    let mut session = model.start_session().expect("session");
+    let _ = model
+        .feed_prompt_session(&mut session, &tokens[..split])
+        .expect("feed prompt");
+    let mut pred_inc = None;
+    for t in &tokens[split..] {
+        pred_inc = Some(model.step_session(&mut session, t).expect("step"));
+    }
+    let pred_inc = pred_inc.expect("final pred");
+
+    assert_eq!(session.steps_processed(), tokens.len());
+    assert!(model.encoder().base_cache_len() > 0);
+    assert!((pred_full.r_pred - pred_inc.r_pred).abs() < 1e-6);
+    for i in 0..64 {
+        assert!(
+            (pred_full.bit_logits[i] - pred_inc.bit_logits[i]).abs() < 1e-6,
+            "bit {i} mismatch: full={} inc={}",
+            pred_full.bit_logits[i],
+            pred_inc.bit_logits[i]
+        );
+    }
+}
