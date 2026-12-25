@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-25
+
+### Added
+- Native `.axon` binary checkpoint and complete model bundle persistence (`src/train/checkpoint.rs`: `save_checkpoint`, `load_checkpoint`, `save_model_bundle`, `load_model_bundle`, `AxonModel::save_bundle`, `AxonModel::load_bundle`) writing `model.axon`, `config.json`, and `lexicon/` with sanitized error codes `ERR-0600004` and `ERR-0600005`.
+- Exact lexicon directory loader (`Lexicon::load_dir_exact`) for faithful bundle and custom balanced dictionary reloads.
+- End-to-end training benchmark and model bundle exporter example (`examples/train_hf.rs`).
+
+### Changed
+- Upgraded automatic dynamic and directory-fallback 64-bit signatures (`src/tokenizer/proximity.rs` and `src/tokenizer/io.rs`) to balanced 32-of-64 bitmasks to eliminate sparse-bit majority-zero bias during training and Jaccard decoding.
+
 ## [0.2.0] - 2026-12-25
 
 ### Added

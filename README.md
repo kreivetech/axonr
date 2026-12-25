@@ -43,12 +43,13 @@ axonr/
 │   ├── lib.rs                  # Public crate facade and re-exports
 │   ├── error.rs                # Sanitized AxonError and ErrorCode definitions
 │   ├── config.rs               # Validated ModelConfig and TrainConfig
-│   ├── backend/                # Compute abstractions (CPU native and future wgpu GPU/iGPU)
+│   ├── backend/                # Compute abstractions (CPU native and wgpu GPU/iGPU)
 │   ├── tokenizer/              # Phase 1: proximity, dynamic subcategories, disambiguation
 │   ├── tensor/                 # Phase 2: i8 quantization, synthesis, dynamic modulation
 │   ├── layer/                  # Phase 3: fixed i8 slot buffer, sparse context, reversible blocks
 │   ├── head/                   # Phase 4: 65-D projection, hybrid loss, fast decode
-│   └── train/                  # Phase 5: reversible backward, linear scan, factored optimizer
+│   └── train/                  # Phase 5: reversible backward, linear scan, optimizer, .axon checkpoints
+├── examples/                   # End-to-end training benchmark and bundle export example
 └── tests/                      # Phase-by-phase integration and numerical verification tests
 ```
 

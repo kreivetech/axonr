@@ -1,6 +1,6 @@
 [package]
 name = "axonr"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 authors = ["Kreive Tech <contact@kreive.com.br>"]
 description = "Memory-efficient neural model training library in Rust for training capable models on CPUs, iGPUs, and consumer GPUs without datacenter hardware."
@@ -10,7 +10,7 @@ license-file = "LICENSE"
 readme = "README.md"
 keywords = ["machine-learning", "neural-network", "training", "igpu", "wgpu"]
 categories = ["science", "algorithms"]
-exclude = ["docs/"]
+exclude = ["docs/", "data/", "runs/"]
 
 [lib]
 name = "axonr"
