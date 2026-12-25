@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{AxonError, ErrorCode, Result};
-use crate::tokenizer::lexicon::Lexicon;
+use crate::tokenizer::lexicon::{Lexicon, balanced_subcategory_mask};
 use crate::tokenizer::sense::{SenseCandidate, SenseCoord};
 
 const CATEGORIES_FILE: &str = "categories.tsv";
@@ -285,35 +285,5 @@ fn parse_hex_mask(raw: &str) -> Result<u64> {
 /// Derives a balanced 64-bit signature (16 category bits + 16 subcategory bits = 32 ones)
 /// when a `<lang>.tsv` file omits an explicit `subcategories.tsv` definition.
 fn deterministic_subcategory_mask(cat: &str, sub: &str) -> u64 {
-    let lo = balanced_half_mask(fnv1a64(cat));
-    let hi = balanced_half_mask(fnv1a64(&format!("{cat}.{sub}")));
-    u64::from(lo) | (u64::from(hi) << 32)
-}
-
-fn balanced_half_mask(seed: u64) -> u32 {
-    let mut state = seed;
-    let mut indices: [u8; 32] = core::array::from_fn(|i| i as u8);
-    for i in (1..32).rev() {
-        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        let j = (z as usize) % (i + 1);
-        indices.swap(i, j);
-    }
-    let mut mask = 0u32;
-    for &bit in &indices[..16] {
-        mask |= 1u32 << bit;
-    }
-    mask
-}
-
-fn fnv1a64(text: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in text.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
+    balanced_subcategory_mask(cat, sub)
 }

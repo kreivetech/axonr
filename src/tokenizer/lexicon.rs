@@ -74,34 +74,25 @@ impl Lexicon {
 
     /// Creates a lexicon pre-populated with standard punctuation and operator symbols
     /// registered in the canonical `"en"` dictionary under the `"symbol"` category.
+    ///
+    /// Each symbol group receives a balanced 32-of-64 bitmask (16 shared `"symbol"`
+    /// category bits + 16 group-specific bits) so symbols never introduce popcount bias.
     pub fn with_default_symbols() -> Result<Self> {
         let mut lex = Self::new();
         let sym_cat = lex.get_or_create_category("symbol")?;
 
-        let groups: [(&str, u64, &[&str]); 4] = [
-            (
-                "connector",
-                0x0000_0000_0000_000F,
-                &["_", "-", ".", ":", ";", ","],
-            ),
+        let groups: [(&str, &[&str]); 4] = [
+            ("connector", &["_", "-", ".", ":", ";", ","]),
             (
                 "operator",
-                0x0000_0000_0000_00F0,
                 &["+", "*", "/", "=", "!", "<", ">", "&", "|", "%", "^"],
             ),
-            (
-                "delimiter",
-                0x0000_0000_0000_0F00,
-                &["(", ")", "[", "]", "{", "}", "\"", "'"],
-            ),
-            (
-                "sigil",
-                0x0000_0000_0000_F000,
-                &["?", "@", "#", "$", "~", "\\"],
-            ),
+            ("delimiter", &["(", ")", "[", "]", "{", "}", "\"", "'"]),
+            ("sigil", &["?", "@", "#", "$", "~", "\\"]),
         ];
 
-        for (sub_name, mask, symbols) in groups {
+        for (sub_name, symbols) in groups {
+            let mask = balanced_subcategory_mask("symbol", sub_name);
             let sub_id = lex.get_or_create_subcategory(sym_cat, sub_name, mask)?;
             let denom = symbols.len() as f32 + 1.0;
             for (idx, sym) in symbols.iter().enumerate() {
@@ -247,8 +238,8 @@ impl Lexicon {
     }
 
     /// Dynamically derives and registers a composite subcategory from recognized component
-    /// coordinates `(e_1, ..., e_q)` using `b_comp = b_1 | ... | b_q` and
-    /// `r_comp = (1 / q) * sum(r_i)`.
+    /// coordinates `(e_1, ..., e_q)` using a density-preserving balanced 32-of-64 majority
+    /// bitmask (preventing bitwise-OR saturation) and `r_comp = (1 / q) * sum(r_i)`.
     pub fn get_or_create_composite(
         &mut self,
         lang: &str,
@@ -259,10 +250,9 @@ impl Lexicon {
             return Err(AxonError::new(ErrorCode::EmptyInput));
         };
 
-        let mut bitmask = 0u64;
+        let bitmask = balanced_composite_mask(label, components);
         let mut r_sum = 0.0f32;
         for comp in components {
-            bitmask |= comp.bitmask;
             r_sum += comp.coord;
         }
 
@@ -359,4 +349,100 @@ fn push_unique(bucket: &mut Vec<String>, term: &str) {
     if !bucket.iter().any(|existing| existing == term) {
         bucket.push(term.to_string());
     }
+}
+
+/// Deterministic 64-bit FNV-1a hash shared across Phase 1 bitmask and coordinate helpers.
+pub(crate) fn fnv1a64(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[inline]
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Produces a balanced 16-of-32 half-mask via SplitMix64 Fisher-Yates shuffle.
+fn balanced_half_mask(seed: u64) -> u32 {
+    let mut state = seed;
+    let mut indices: [u8; 32] = core::array::from_fn(|i| i as u8);
+    for i in (1..32).rev() {
+        let j = (splitmix64_next(&mut state) as usize) % (i + 1);
+        indices.swap(i, j);
+    }
+    let mut mask = 0u32;
+    for &bit in &indices[..16] {
+        mask |= 1u32 << bit;
+    }
+    mask
+}
+
+/// Derives a balanced 32-of-64 signature combining 16 macro-category bits (low half)
+/// with 16 subcategory-specific bits (high half).
+pub(crate) fn balanced_subcategory_mask(cat: &str, sub: &str) -> u64 {
+    let lo = balanced_half_mask(fnv1a64(cat));
+    let hi = balanced_half_mask(fnv1a64(&format!("{cat}.{sub}")));
+    u64::from(lo) | (u64::from(hi) << 32)
+}
+
+/// Derives a balanced 32-of-64 signature for a dynamically created standalone subcategory.
+pub(crate) fn balanced_mask_from_text(text: &str) -> u64 {
+    let mut state = fnv1a64(text);
+    let mut indices: [u8; 64] = core::array::from_fn(|i| i as u8);
+    for i in (1..64).rev() {
+        let j = (splitmix64_next(&mut state) as usize) % (i + 1);
+        indices.swap(i, j);
+    }
+    let mut mask = 0u64;
+    for &bit in &indices[..32] {
+        mask |= 1u64 << bit;
+    }
+    mask
+}
+
+/// Combines component bitmasks into a composite signature without bitwise-OR saturation.
+///
+/// - When the union of component masks has `<= 32` set bits (e.g., low-density custom
+///   dictionaries), returns the exact union `b_1 | ... | b_q`.
+/// - When the union exceeds 32 set bits (as happens with balanced 32-of-64 signatures),
+///   performs inverse-popcount weighted majority voting across components with a
+///   deterministic SplitMix64 tie-breaker from `label`, selecting exactly 32 bits.
+pub(crate) fn balanced_composite_mask(label: &str, components: &[SenseCoord]) -> u64 {
+    let mut union = 0u64;
+    for comp in components {
+        union |= comp.bitmask;
+    }
+    if union.count_ones() <= 32 {
+        return union;
+    }
+
+    let mut scores = [0u32; 64];
+    for comp in components {
+        let weight = 64u32 / comp.bitmask.count_ones().max(1);
+        let mut bits = comp.bitmask;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            scores[idx] = scores[idx].saturating_add(weight);
+            bits &= bits - 1;
+        }
+    }
+
+    let mut state = fnv1a64(&normalize_key(label));
+    let mut ranked: [(u32, u64, u8); 64] =
+        core::array::from_fn(|i| (scores[i], splitmix64_next(&mut state), i as u8));
+    ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut mask = 0u64;
+    for &(_, _, bit) in &ranked[..32] {
+        mask |= 1u64 << bit;
+    }
+    mask
 }

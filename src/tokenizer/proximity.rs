@@ -6,7 +6,9 @@
 use std::collections::HashSet;
 
 use crate::error::Result;
-use crate::tokenizer::lexicon::{Lexicon, normalize_key, omit_one};
+use crate::tokenizer::lexicon::{
+    Lexicon, balanced_mask_from_text, fnv1a64, normalize_key, omit_one,
+};
 use crate::tokenizer::sense::{SenseCandidate, SenseCoord};
 
 /// Computes the Damerau-Levenshtein distance `d_DL(a, b)` over Unicode scalar values.
@@ -365,31 +367,7 @@ fn deterministic_unit_coord(text: &str) -> f32 {
 }
 
 /// Produces a balanced 64-bit signature (32 ones, 32 zeros) from FNV-1a hash
-/// so dynamic subcategories never suffer sparse-bit bias during Jaccard decoding.
+/// so dynamic subcategories never suffer sparse-bit bias during decoding.
 fn fnv1a_sparse_mask(text: &str) -> u64 {
-    let mut state = fnv1a64(text);
-    let mut indices: [u8; 64] = core::array::from_fn(|i| i as u8);
-    for i in (1..64).rev() {
-        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        let j = (z as usize) % (i + 1);
-        indices.swap(i, j);
-    }
-    let mut mask = 0u64;
-    for &bit in &indices[..32] {
-        mask |= 1u64 << bit;
-    }
-    mask
-}
-
-fn fnv1a64(text: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in text.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
+    balanced_mask_from_text(text)
 }

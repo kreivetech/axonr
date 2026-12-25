@@ -261,3 +261,58 @@ fn lexicon_load_dir_supports_minimal_single_tsv_and_sanitizes_errors() {
         "[ERR-0200004] Lexicon directory read or write failed"
     );
 }
+
+#[test]
+fn balanced_default_symbols_and_composites_never_saturate_popcount() {
+    let mut lex = Lexicon::with_default_symbols().expect("default symbols");
+
+    // All built-in symbol subcategories must have exact 32-of-64 balance and share 16 category bits
+    assert_eq!(lex.subcategory_count(), 4);
+    let sym_lo = lex.subcategories()[0].bitmask & 0xFFFF_FFFF;
+    assert_eq!(sym_lo.count_ones(), 16);
+    for sub in lex.subcategories() {
+        assert_eq!(sub.bitmask.count_ones(), 32);
+        assert_eq!(sub.bitmask & 0xFFFF_FFFF, sym_lo);
+    }
+
+    // Add balanced 32-of-64 numeric tokens and compose a 5-component expression ("90-60=30")
+    let cat_num = lex.get_or_create_category("number").expect("cat num");
+    let mask_90 = 0xAAAA_5555_0F0F_F0F0_u64;
+    let mask_60 = 0xAAAA_3333_0F0F_CC33_u64;
+    let mask_30 = 0xAAAA_0F0F_0F0F_AA55_u64;
+    assert_eq!(mask_90.count_ones(), 32);
+    assert_eq!(mask_60.count_ones(), 32);
+    assert_eq!(mask_30.count_ones(), 32);
+
+    let s90 = lex.get_or_create_subcategory(cat_num, "n90", mask_90).expect("s90");
+    let s60 = lex.get_or_create_subcategory(cat_num, "n60", mask_60).expect("s60");
+    let s30 = lex.get_or_create_subcategory(cat_num, "n30", mask_30).expect("s30");
+    lex.insert_entry("en", "90", SenseCandidate::new(SenseCoord::new(cat_num, s90, 0.9, mask_90).expect("c"), 1.0).expect("s"), Some("90")).expect("ins");
+    lex.insert_entry("en", "60", SenseCandidate::new(SenseCoord::new(cat_num, s60, 0.6, mask_60).expect("c"), 1.0).expect("s"), Some("60")).expect("ins");
+    lex.insert_entry("en", "30", SenseCandidate::new(SenseCoord::new(cat_num, s30, 0.3, mask_30).expect("c"), 1.0).expect("s"), Some("30")).expect("ins");
+
+    let cfg = ModelConfig::default();
+    let mut tok = HybridTokenizer::new(lex, &cfg, DEFAULT_SIMILARITY_THRESHOLD).expect("tok");
+
+    // 2-component and 5-component composites must stay strictly balanced at 32 ones
+    let pair = tok.tokenize("en", "90-60").expect("pair");
+    let expr = tok.tokenize("en", "90-60=30").expect("expr");
+    assert_eq!(pair[0].coord.bitmask.count_ones(), 32);
+    assert_eq!(expr[0].coord.bitmask.count_ones(), 32);
+
+    // Every bit shared across all components of 90-60=30 must remain set
+    let c90 = tok.tokenize("en", "90").expect("90")[0].coord;
+    let c60 = tok.tokenize("en", "60").expect("60")[0].coord;
+    let c30 = tok.tokenize("en", "30").expect("30")[0].coord;
+    let c_minus = tok.tokenize("en", "-").expect("-")[0].coord;
+    let c_eq = tok.tokenize("en", "=").expect("=")[0].coord;
+    let shared_all = c90.bitmask & c60.bitmask & c30.bitmask & c_minus.bitmask & c_eq.bitmask;
+    assert_eq!(expr[0].coord.bitmask & shared_all, shared_all);
+
+    // Strong proximity preserved to constituent components, ordered by component share
+    let prox_num = proximity(&expr[0].coord, &c90, 0.75);
+    let prox_minus = proximity(&expr[0].coord, &c_minus, 0.75);
+    assert!(prox_num > 0.3);
+    assert!(prox_num > prox_minus);
+    assert!(prox_minus > 0.15);
+}
