@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- Real portable GPU and integrated GPU (iGPU) compute backend (`src/backend/gpu.rs`) powered by optional `wgpu 24` (`features = ["igpu"]` / `["wgpu"]`) with reusable scratch buffers and 5 native WGSL kernels (`matvec`, `matvec_transpose`, `accumulate_outer`, 64-bit `bitmask_jaccard`, `linear_scan`).
+- Zero-dependency cross-platform CPU, RAM, and GPU/UMA hardware profiler (`src/backend/hardware.rs`) and `ActiveBackend::auto_detect()` (`src/backend/mod.rs`).
+
 ## [0.1.0] - 2026-12-25
 
 ### Added

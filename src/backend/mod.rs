@@ -5,11 +5,105 @@
 
 pub mod cpu;
 pub mod gpu;
+pub mod hardware;
 
 use crate::error::Result;
 
 pub use cpu::CpuBackend;
 pub use gpu::GpuBackend;
+pub use hardware::{GpuInfo, GpuKind, HardwareDetector, HardwareInfo};
+
+/// Runtime-selected compute backend (automatically picks hardware iGPU/GPU when enabled
+/// and available, falling back cleanly to calibrated multi-thread CPU).
+#[derive(Debug, Clone)]
+pub enum ActiveBackend {
+    /// Native host CPU backend.
+    Cpu(CpuBackend),
+    /// Active hardware GPU or iGPU (`wgpu`) backend.
+    Gpu(GpuBackend),
+}
+
+impl ActiveBackend {
+    /// Automatically selects a hardware GPU/iGPU via `wgpu` when compiled with
+    /// `features = ["igpu"]` and an adapter is available, otherwise returns a
+    /// hardware-calibrated [`CpuBackend`].
+    pub fn auto_detect() -> Self {
+        if let Some(gpu) = GpuBackend::global() {
+            return Self::Gpu(gpu);
+        }
+        let info = HardwareDetector::new().detect_system();
+        Self::Cpu(CpuBackend::new(info.recommended_threads))
+    }
+}
+
+impl ComputeBackend for ActiveBackend {
+    fn capabilities(&self) -> BackendCapabilities {
+        match self {
+            Self::Cpu(b) => b.capabilities(),
+            Self::Gpu(b) => b.capabilities(),
+        }
+    }
+
+    fn matvec(
+        &self,
+        matrix: &[f32],
+        rows: usize,
+        cols: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<()> {
+        match self {
+            Self::Cpu(b) => b.matvec(matrix, rows, cols, x, out),
+            Self::Gpu(b) => b.matvec(matrix, rows, cols, x, out),
+        }
+    }
+
+    fn matvec_transpose(
+        &self,
+        matrix: &[f32],
+        rows: usize,
+        cols: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<()> {
+        match self {
+            Self::Cpu(b) => b.matvec_transpose(matrix, rows, cols, x, out),
+            Self::Gpu(b) => b.matvec_transpose(matrix, rows, cols, x, out),
+        }
+    }
+
+    fn accumulate_outer(&self, dst: &mut [f32], a: &[f32], b: &[f32]) -> Result<()> {
+        match self {
+            Self::Cpu(b_end) => b_end.accumulate_outer(dst, a, b),
+            Self::Gpu(b_end) => b_end.accumulate_outer(dst, a, b),
+        }
+    }
+
+    fn bitmask_jaccard_batch(
+        &self,
+        query: u64,
+        candidates: &[u64],
+        out: &mut [f32],
+    ) -> Result<()> {
+        match self {
+            Self::Cpu(b) => b.bitmask_jaccard_batch(query, candidates, out),
+            Self::Gpu(b) => b.bitmask_jaccard_batch(query, candidates, out),
+        }
+    }
+
+    fn linear_prefix_scan(
+        &self,
+        decay: &[f32],
+        inputs: &[f32],
+        initial: &[f32],
+        out: &mut [f32],
+    ) -> Result<()> {
+        match self {
+            Self::Cpu(b) => b.linear_prefix_scan(decay, inputs, initial, out),
+            Self::Gpu(b) => b.linear_prefix_scan(decay, inputs, initial, out),
+        }
+    }
+}
 
 /// Target execution hardware class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

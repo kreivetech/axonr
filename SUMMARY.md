@@ -17,7 +17,7 @@ Directory map for quick navigation across `axonr`.
   - `lib.rs`: Public API facade and module wiring.
   - `error.rs`: `ErrorCode`, `AxonError`, `Result<T>`, and centralized error sanitizer.
   - `config.rs`: `ModelConfig` and `TrainConfig` with strict validation.
-  - `backend/`: Compute backend trait (`mod.rs`), native CPU (`cpu.rs`), and future GPU/iGPU (`gpu.rs`).
+  - `backend/`: Compute backend trait (`mod.rs`), native CPU (`cpu.rs`), real `wgpu` GPU/iGPU (`gpu.rs`), and host hardware/UMA detector (`hardware.rs`).
   - `tokenizer/`: Phase 1 hybrid proximity tokenizer (`sense.rs`, `lexicon.rs`, `proximity.rs`, `disambiguate.rs`).
   - `tensor/`: Phase 2 initial tensor generation (`quant.rs`, `synthesis.rs`, `modulation.rs`).
   - `layer/`: Phase 3 reversible sparse categorical layers (`state.rs`, `context.rs`, `reversible.rs`).

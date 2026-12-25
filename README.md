@@ -14,9 +14,19 @@
 
 Requires a recent Rust toolchain (`cargo` and `rustc`).
 
+```toml
+# Zero-dependency CPU core
+[dependencies]
+axonr = "0.1"
+
+# Integrated or discrete GPU acceleration via Vulkan, Metal, or DX12 (Intel, AMD, Apple, NVIDIA)
+# axonr = { version = "0.1", features = ["igpu"] }
+```
+
 ```bash
 cargo check
 cargo test
+cargo test --features igpu
 ```
 
 ## Architecture
