@@ -1,0 +1,77 @@
+//! Phase 4: Compact 65-D output head, exponential-free hybrid loss (Squared Hinge + Huber),
+//! and microsecond `POPCNT` + binary search decoding with direct multilingual translation.
+
+pub mod decode;
+pub mod loss;
+pub mod projection;
+
+use crate::config::ModelConfig;
+use crate::error::Result;
+use crate::tokenizer::{Lexicon, SenseCoord};
+
+pub use decode::{DecodedPrediction, binarize_logits, decode_prediction};
+pub use loss::{LossOutput, hybrid_loss};
+pub use projection::{CrossHead, HeadGrads, HeadPrediction};
+
+/// High-level Phase 4 orchestrator wrapping [`CrossHead`], hybrid loss hyperparameters,
+/// and direct lexical decoding.
+#[derive(Debug, Clone)]
+pub struct OutputHead {
+    projection: CrossHead,
+    lambda: f32,
+    huber_delta: f32,
+}
+
+impl OutputHead {
+    /// Creates an [`OutputHead`] validated against `config` and deterministically seeded.
+    pub fn new(config: &ModelConfig, seed: u64) -> Result<Self> {
+        config.validate()?;
+        let projection = CrossHead::new(config.model_dim(), seed)?;
+        Ok(Self {
+            projection,
+            lambda: config.lambda,
+            huber_delta: config.huber_delta,
+        })
+    }
+
+    /// Returns a read-only reference to the underlying 65-D [`CrossHead`].
+    pub fn projection(&self) -> &CrossHead {
+        &self.projection
+    }
+
+    /// Returns a mutable reference to the underlying 65-D [`CrossHead`].
+    pub fn projection_mut(&mut self) -> &mut CrossHead {
+        &mut self.projection
+    }
+
+    /// Computes the 65-D coordinate prediction from final layer output `y_t`.
+    pub fn forward(&self, y: &[f32]) -> Result<HeadPrediction> {
+        self.projection.forward(y)
+    }
+
+    /// Runs forward projection, computes hybrid Squared Hinge + Huber loss against `target`,
+    /// accumulates parameter gradients into `grads`, and returns `(LossOutput, dy_t)`.
+    pub fn loss_and_backward(
+        &self,
+        y: &[f32],
+        target: &SenseCoord,
+        grads: &mut HeadGrads,
+    ) -> Result<(LossOutput, Vec<f32>)> {
+        let pred = self.projection.forward(y)?;
+        let loss_out = hybrid_loss(&pred, target, self.lambda, self.huber_delta)?;
+        let dy = self
+            .projection
+            .backward(y, &loss_out.d_p_bit, loss_out.d_p_r, grads)?;
+        Ok((loss_out, dy))
+    }
+
+    /// Decodes a 65-D prediction directly into the closest word or symbol in `target_lang`.
+    pub fn decode(
+        &self,
+        prediction: &HeadPrediction,
+        lexicon: &Lexicon,
+        target_lang: &str,
+    ) -> Result<DecodedPrediction> {
+        decode_prediction(prediction, lexicon, target_lang)
+    }
+}
