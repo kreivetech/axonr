@@ -11,7 +11,9 @@ use std::path::Path;
 use crate::backend::{ActiveBackend, ComputeBackend, CpuBackend, GpuBackend};
 use crate::config::{ModelConfig, TrainConfig};
 use crate::error::{AxonError, ErrorCode, Result};
-use crate::head::{DecodedPrediction, HeadGrads, HeadPrediction, OutputHead};
+use crate::head::{
+    DecodeOptions, DecodedPrediction, HeadGrads, HeadPrediction, OutputHead,
+};
 use crate::layer::LayerStack;
 use crate::tensor::InitialTensorEncoder;
 use crate::tokenizer::{Lexicon, ResolvedToken};
@@ -162,6 +164,42 @@ impl AxonModel {
     ) -> Result<DecodedPrediction> {
         let pred = self.predict_next_with_backend(tokens, backend)?;
         self.head.decode(&pred, lexicon, target_lang)
+    }
+
+    /// Runs inference over `tokens` on CPU and decodes with explicit [`DecodeOptions`]
+    /// and linear repetition damping against `recent_terms`.
+    pub fn decode_next_with_options(
+        &mut self,
+        tokens: &[ResolvedToken],
+        lexicon: &Lexicon,
+        target_lang: &str,
+        recent_terms: &[&str],
+        options: &DecodeOptions,
+    ) -> Result<DecodedPrediction> {
+        self.decode_next_with_options_and_backend(
+            tokens,
+            lexicon,
+            target_lang,
+            recent_terms,
+            options,
+            &CpuBackend::single_thread(),
+        )
+    }
+
+    /// Runs inference over `tokens` through `backend` and decodes with explicit
+    /// [`DecodeOptions`] and linear repetition damping against `recent_terms`.
+    pub fn decode_next_with_options_and_backend(
+        &mut self,
+        tokens: &[ResolvedToken],
+        lexicon: &Lexicon,
+        target_lang: &str,
+        recent_terms: &[&str],
+        options: &DecodeOptions,
+        backend: &dyn ComputeBackend,
+    ) -> Result<DecodedPrediction> {
+        let pred = self.predict_next_with_backend(tokens, backend)?;
+        self.head
+            .decode_with_options(&pred, lexicon, target_lang, recent_terms, options)
     }
 }
 

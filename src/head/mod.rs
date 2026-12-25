@@ -10,7 +10,10 @@ use crate::config::ModelConfig;
 use crate::error::{AxonError, ErrorCode, Result};
 use crate::tokenizer::{Lexicon, SenseCoord};
 
-pub use decode::{DecodedPrediction, binarize_logits, decode_prediction};
+pub use decode::{
+    DecodeOptions, DecodedPrediction, binarize_logits, bipolar_margin_score, decode_prediction,
+    decode_prediction_with_options,
+};
 pub use loss::{LossOutput, hybrid_loss};
 pub use projection::{CrossHead, HeadGrads, HeadPrediction};
 
@@ -110,6 +113,23 @@ impl OutputHead {
         lexicon: &Lexicon,
         target_lang: &str,
     ) -> Result<DecodedPrediction> {
-        decode_prediction(prediction, lexicon, target_lang)
+        let opts = DecodeOptions {
+            lambda: self.lambda,
+            ..DecodeOptions::default()
+        };
+        decode_prediction_with_options(prediction, lexicon, target_lang, &[], &opts)
+    }
+
+    /// Decodes a 65-D prediction using explicit [`DecodeOptions`] and `recent_terms`
+    /// for exponential-free linear repetition damping.
+    pub fn decode_with_options(
+        &self,
+        prediction: &HeadPrediction,
+        lexicon: &Lexicon,
+        target_lang: &str,
+        recent_terms: &[&str],
+        options: &DecodeOptions,
+    ) -> Result<DecodedPrediction> {
+        decode_prediction_with_options(prediction, lexicon, target_lang, recent_terms, options)
     }
 }

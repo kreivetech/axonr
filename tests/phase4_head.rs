@@ -1,5 +1,6 @@
 use axonr::head::{
-    CrossHead, HeadGrads, HeadPrediction, OutputHead, decode_prediction, hybrid_loss,
+    CrossHead, DecodeOptions, HeadGrads, HeadPrediction, OutputHead, decode_prediction,
+    decode_prediction_with_options, hybrid_loss,
 };
 use axonr::tokenizer::{Lexicon, SenseCandidate, SenseCoord};
 use axonr::{AxonError, BITMASK_BITS, ErrorCode, ModelConfig};
@@ -191,4 +192,72 @@ fn invalid_prediction_and_empty_decode_return_sanitized_errors() {
         err_dec.sanitized_message(),
         "[ERR-0500002] Output coordinate decoding failed"
     );
+
+    let bad_opts = DecodeOptions {
+        repetition_penalty: -0.1,
+        ..DecodeOptions::default()
+    };
+    let err_opts = decode_prediction_with_options(&ok_pred, &empty_lex, "en", &[], &bad_opts)
+        .expect_err("negative penalty");
+    assert_eq!(err_opts, AxonError::new(ErrorCode::InvalidHyperparameter));
+}
+
+#[test]
+fn bipolar_margin_decoding_respects_confidence_and_damps_repetition() {
+    let mut lex = Lexicon::new();
+    let cat = lex.get_or_create_category("test").expect("cat");
+
+    // Two balanced 32-of-64 masks differing on 6 bits:
+    // mask_a has bits 0..32 set; mask_b flips bits {0,1,2} off and {32,33,34} on.
+    let mask_a: u64 = 0x0000_0000_FFFF_FFFF;
+    let mask_b: u64 = (mask_a & !0x7) | (0x7u64 << 32);
+    assert_eq!(mask_a.count_ones(), 32);
+    assert_eq!(mask_b.count_ones(), 32);
+
+    let sub_a = lex.get_or_create_subcategory(cat, "a", mask_a).expect("sa");
+    let sub_b = lex.get_or_create_subcategory(cat, "b", mask_b).expect("sb");
+
+    for (r, term) in [(0.20, "river"), (0.50, "stream"), (0.80, "ocean")] {
+        let c = SenseCoord::new(cat, sub_a, r, mask_a).expect("ca");
+        lex.insert_entry("en", term, SenseCandidate::new(c, 1.0).expect("s"), Some(term))
+            .expect("ins a");
+    }
+    let cb = SenseCoord::new(cat, sub_b, 0.50, mask_b).expect("cb");
+    lex.insert_entry("en", "stone", SenseCandidate::new(cb, 1.0).expect("s"), Some("stone"))
+        .expect("ins b");
+
+    // Construct logits matching mask_a strongly (+1/-1) on bits 0,1 (high confidence),
+    // while 4 other bits (2 and 32,33,34) have tiny uncertain noise (+0.02/-0.02) favoring mask_b.
+    // Hard binarization would pick mask_b (4 vs 2 bits), but bipolar margin picks mask_a!
+    let mut bit_logits = [-1.0f32; BITMASK_BITS];
+    for i in 0..32 {
+        bit_logits[i] = 1.0;
+    }
+    bit_logits[2] = -0.02;
+    bit_logits[32] = 0.02;
+    bit_logits[33] = 0.02;
+    bit_logits[34] = 0.02;
+
+    let pred = HeadPrediction {
+        bit_logits,
+        r_pred: 0.51,
+    };
+
+    let dec = decode_prediction(&pred, &lex, "en").expect("margin decode");
+    assert_eq!(dec.subcategory, sub_a);
+    assert_eq!(dec.term, "stream");
+    assert!(dec.margin_score > 0.90);
+
+    // Linear repetition damping shifts deterministically away from recently emitted "stream"
+    let damped_opts = DecodeOptions {
+        lambda: 0.75,
+        candidate_subcategories: 4,
+        repetition_penalty: 0.25,
+        repetition_window: 4,
+    };
+    let dec_damped =
+        decode_prediction_with_options(&pred, &lex, "en", &["river", "stream"], &damped_opts)
+            .expect("damped decode");
+    assert_ne!(dec_damped.term, "stream");
+    assert_ne!(dec_damped.term, "river");
 }
