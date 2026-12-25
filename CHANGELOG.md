@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-25
+
 ### Added
 - Modular Rust crate scaffolding (`Cargo.toml`, `src/` modules, and `tests/` placeholders).
 - Core error sanitization (`src/error.rs`) and catalog (`ERROR_CODES.md`).
@@ -17,3 +19,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Phase 3 reversible sparse categorical layers (`src/layer/` and `tests/phase3_layer.rs`) with static `K_max` `i8` slot buffer, energy decay/absorption eviction, `AND + POPCNT` convex context reader, and low-rank Softsign reversible blocks.
 - Phase 4 compact 65-D output head (`src/head/` and `tests/phase4_head.rs`) with cross projection, Squared Hinge + Huber loss, and `POPCNT` + binary-search multilingual decoding.
 - Phase 5 end-to-end training (`src/train/` and `tests/phase5_train.rs`) with `AxonModel`, `Trainer`, exact layer reversal + full-sequence linear reverse scan, `O(m + n)` factored adaptive optimizer, and Active-Only sparse modulation updates.
+- Compute backend abstractions (`src/backend/`) with zero-dependency native CPU backend (`POPCNT`, SIMD-friendly loops, scoped thread cap, linear prefix scan) and portable WGSL GPU/iGPU kernel interface.
