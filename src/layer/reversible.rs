@@ -85,6 +85,30 @@ impl LayerGrads {
         self.d_rho_c.fill(0.0);
         self.d_rho_g.fill(0.0);
     }
+
+    /// Accumulates `scale * other` in place into this gradient buffer.
+    pub fn add_scaled(&mut self, other: &Self, scale: f32) -> Result<()> {
+        if self.d_v1.len() != other.d_v1.len() || self.d_wx.len() != other.d_wx.len() {
+            return Err(AxonError::new(ErrorCode::DimensionMismatch));
+        }
+        add_scaled_slice(&mut self.d_v1, &other.d_v1, scale);
+        add_scaled_slice(&mut self.d_u1, &other.d_u1, scale);
+        add_scaled_slice(&mut self.d_v2, &other.d_v2, scale);
+        add_scaled_slice(&mut self.d_u2, &other.d_u2, scale);
+        add_scaled_slice(&mut self.d_wx, &other.d_wx, scale);
+        add_scaled_slice(&mut self.d_wctx, &other.d_wctx, scale);
+        add_scaled_slice(&mut self.d_wg, &other.d_wg, scale);
+        add_scaled_slice(&mut self.d_rho_c, &other.d_rho_c, scale);
+        add_scaled_slice(&mut self.d_rho_g, &other.d_rho_g, scale);
+        Ok(())
+    }
+}
+
+#[inline]
+fn add_scaled_slice(dst: &mut [f32], src: &[f32], scale: f32) {
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d += s * scale;
+    }
 }
 
 /// A single reversible low-rank Softsign sparse-categorical memory layer.

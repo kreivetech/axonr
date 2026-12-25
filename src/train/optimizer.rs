@@ -72,16 +72,16 @@ impl FactoredMatrixState {
         }
 
         let mean_v_row = self.v_row.iter().sum::<f32>() * inv_rows + cfg.epsilon;
-        let mut delta = vec![0.0f32; total];
-        let mut sq_delta_sum = 0.0f32;
+        let inv_mean_v_row = 1.0 / mean_v_row;
 
+        // Streaming pass 1: compute global RMS norm of factored updates with zero heap allocation
+        let mut sq_delta_sum = 0.0f32;
         for i in 0..self.rows {
-            let vr = self.v_row[i];
+            let vr = self.v_row[i] * inv_mean_v_row;
+            let row_off = i * self.cols;
             for j in 0..self.cols {
-                let idx = i * self.cols + j;
-                let v_hat = (vr * self.v_col[j]) / mean_v_row;
-                let step_val = grad[idx] / (v_hat.sqrt() + cfg.epsilon);
-                delta[idx] = step_val;
+                let v_hat = vr * self.v_col[j];
+                let step_val = grad[row_off + j] / (v_hat.sqrt() + cfg.epsilon);
                 sq_delta_sum += step_val * step_val;
             }
         }
@@ -89,9 +89,17 @@ impl FactoredMatrixState {
         let rms = (sq_delta_sum / (total as f32)).sqrt();
         let clip_scale = 1.0 / (rms / cfg.rms_clip).max(1.0);
 
-        for idx in 0..total {
-            let upd = clip_scale * delta[idx] + cfg.weight_decay * weights[idx];
-            weights[idx] -= cfg.learning_rate * upd;
+        // Streaming pass 2: apply clipped update and decoupled weight decay in place
+        for i in 0..self.rows {
+            let vr = self.v_row[i] * inv_mean_v_row;
+            let row_off = i * self.cols;
+            for j in 0..self.cols {
+                let idx = row_off + j;
+                let v_hat = vr * self.v_col[j];
+                let step_val = grad[idx] / (v_hat.sqrt() + cfg.epsilon);
+                let upd = clip_scale * step_val + cfg.weight_decay * weights[idx];
+                weights[idx] -= cfg.learning_rate * upd;
+            }
         }
 
         Ok(())
@@ -263,6 +271,21 @@ impl FactoredOptimizer {
         self.step_count
     }
 
+    /// Returns the active learning rate.
+    pub const fn learning_rate(&self) -> f32 {
+        self.config.learning_rate
+    }
+
+    /// Updates the learning rate in place while preserving all accumulated factored
+    /// second-moment states (`v_row`, `v_col`, `v_gamma`, `v_beta`) and `step_count`.
+    pub fn set_learning_rate(&mut self, learning_rate: f32) -> Result<()> {
+        if !learning_rate.is_finite() || learning_rate <= 0.0 {
+            return Err(AxonError::new(ErrorCode::InvalidHyperparameter));
+        }
+        self.config.learning_rate = learning_rate;
+        Ok(())
+    }
+
     /// Updates all model parameters in place:
     /// - Active-Only updates on `modulation` (`gamma_c` and `beta_s` touched by the batch)
     /// - Factored `O(m + n)` updates on all reversible layer matrices and 65-D output head.
@@ -322,4 +345,28 @@ impl FactoredOptimizer {
 
         Ok(())
     }
+}
+
+/// Computes an exponential-free and trig-free algebraic learning rate with optional
+/// linear warmup followed by smooth hyperbolic decay:
+///
+/// - `step < warmup_steps`: linear ramp from `min_lr` to `base_lr`.
+/// - `step >= warmup_steps`: `min_lr + (base_lr - min_lr) / (1 + decay_rate * (step - warmup_steps))`.
+#[inline]
+pub fn algebraic_lr(
+    base_lr: f32,
+    min_lr: f32,
+    step: u64,
+    warmup_steps: u64,
+    decay_rate: f32,
+) -> f32 {
+    let hi = base_lr.max(min_lr);
+    let lo = min_lr.max(0.0);
+    if warmup_steps > 0 && step < warmup_steps {
+        let frac = ((step + 1) as f32) / (warmup_steps as f32);
+        return lo + (hi - lo) * frac;
+    }
+    let post = step.saturating_sub(warmup_steps) as f32;
+    let rate = decay_rate.max(0.0);
+    lo + (hi - lo) / (1.0 + rate * post)
 }

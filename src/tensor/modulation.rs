@@ -65,6 +65,32 @@ impl ModulationGrads {
         self.d_beta.clear();
     }
 
+    /// Merges `scale * other` into this sparse active-only gradient accumulator.
+    pub fn add_scaled(&mut self, other: &Self, scale: f32) -> Result<()> {
+        if self.dim != other.dim {
+            return Err(AxonError::new(ErrorCode::DimensionMismatch));
+        }
+        for (&cat_id, src) in &other.d_gamma {
+            let dst = self
+                .d_gamma
+                .entry(cat_id)
+                .or_insert_with(|| vec![0.0f32; self.dim]);
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                *d += s * scale;
+            }
+        }
+        for (&sub_id, src) in &other.d_beta {
+            let dst = self
+                .d_beta
+                .entry(sub_id)
+                .or_insert_with(|| vec![0.0f32; self.dim]);
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                *d += s * scale;
+            }
+        }
+        Ok(())
+    }
+
     /// Accumulates `d_gamma[c] += dx * h` and `d_beta[s] += dx` using zero saved
     /// forward activations (`h` is recomputed in place from `sense`).
     pub fn accumulate_token(

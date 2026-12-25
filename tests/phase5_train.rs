@@ -3,7 +3,7 @@ use axonr::tokenizer::{
     DEFAULT_SIMILARITY_THRESHOLD, HybridTokenizer, Lexicon, ResolvedToken, SenseCandidate,
     SenseCoord,
 };
-use axonr::train::{AxonModel, FactoredMatrixState, Trainer, backward_stack};
+use axonr::train::{AxonModel, FactoredMatrixState, Trainer, algebraic_lr, backward_stack};
 use axonr::{AxonError, ErrorCode, ModelConfig, TrainConfig};
 
 fn build_training_lexicon() -> Lexicon {
@@ -354,4 +354,68 @@ fn model_bundle_save_and_load_preserves_exact_predictions_and_sanitizes_corrupti
         err.sanitized_message(),
         "[ERR-0600005] Invalid or corrupted model checkpoint format"
     );
+}
+
+#[test]
+fn train_batch_lr_control_and_algebraic_schedule_work_cleanly() {
+    let model_cfg = ModelConfig {
+        num_layers: 2,
+        rank: 8,
+        k_max: 4,
+        ..ModelConfig::default()
+    };
+    let train_cfg = TrainConfig {
+        learning_rate: 2e-2,
+        ..TrainConfig::default()
+    };
+
+    let lex = build_training_lexicon();
+    let mut tok = HybridTokenizer::new(lex, &model_cfg, DEFAULT_SIMILARITY_THRESHOLD).expect("tok");
+    let seq1 = tok.tokenize("en", "cat drinks water").expect("seq1");
+    let seq2 = tok.tokenize("pt", "gato bebe água").expect("seq2");
+
+    let mut model = AxonModel::new(
+        model_cfg.clone(),
+        tok.lexicon().category_count(),
+        tok.lexicon().subcategory_count(),
+        909,
+    )
+    .expect("model");
+    let mut trainer = Trainer::new(&model_cfg, train_cfg).expect("trainer");
+
+    // Empty batch must return sanitized EmptySequence
+    let empty_err = trainer.train_batch(&mut model, &[]).expect_err("empty batch");
+    assert_eq!(empty_err, AxonError::new(ErrorCode::EmptySequence));
+
+    // Invalid LR must return sanitized InvalidHyperparameter
+    assert_eq!(
+        trainer.set_learning_rate(0.0).expect_err("zero lr"),
+        AxonError::new(ErrorCode::InvalidHyperparameter)
+    );
+    assert_eq!(
+        trainer.set_learning_rate(f32::NAN).expect_err("nan lr"),
+        AxonError::new(ErrorCode::InvalidHyperparameter)
+    );
+
+    // Algebraic warmup + hyperbolic decay check
+    let lr0 = algebraic_lr(1e-2, 1e-3, 0, 10, 0.01);
+    let lr9 = algebraic_lr(1e-2, 1e-3, 9, 10, 0.01);
+    let lr110 = algebraic_lr(1e-2, 1e-3, 110, 10, 0.01);
+    assert!(lr0 > 1e-3 && lr0 < lr9);
+    assert!((lr9 - 1e-2).abs() < 1e-6);
+    assert!(lr110 < lr9 && lr110 > 1e-3);
+
+    // Multi-sequence batch training with dynamic LR update preserving step_count
+    let batch: [&[ResolvedToken]; 2] = [&seq1, &seq2];
+    let first = trainer.train_batch(&mut model, &batch).expect("batch 1");
+    let mut last = first;
+    for step in 1..40u64 {
+        let lr = algebraic_lr(2e-2, 2e-3, step, 5, 0.02);
+        trainer.set_learning_rate(lr).expect("set lr");
+        last = trainer.train_batch(&mut model, &batch).expect("batch");
+    }
+
+    assert_eq!(last.step, 40);
+    assert!(last.mean_loss < first.mean_loss * 0.35);
+    assert!((trainer.learning_rate() - algebraic_lr(2e-2, 2e-3, 39, 5, 0.02)).abs() < 1e-7);
 }

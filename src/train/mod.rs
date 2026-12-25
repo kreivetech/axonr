@@ -14,8 +14,8 @@ use crate::error::{AxonError, ErrorCode, Result};
 use crate::head::{
     DecodeOptions, DecodedPrediction, HeadGrads, HeadPrediction, OutputHead,
 };
-use crate::layer::LayerStack;
-use crate::tensor::InitialTensorEncoder;
+use crate::layer::{LayerGrads, LayerStack};
+use crate::tensor::{InitialTensorEncoder, ModulationGrads};
 use crate::tokenizer::{Lexicon, ResolvedToken};
 
 pub use backward::{backward_stack, backward_stack_with_backend};
@@ -23,7 +23,7 @@ pub use checkpoint::{
     CHECKPOINT_MAGIC, CHECKPOINT_VERSION, load_checkpoint, load_model_bundle, save_checkpoint,
     save_model_bundle,
 };
-pub use optimizer::{FactoredMatrixState, FactoredOptimizer, VectorRmsState};
+pub use optimizer::{FactoredMatrixState, FactoredOptimizer, VectorRmsState, algebraic_lr};
 
 /// End-to-end `axonr` neural model combining Phases 2, 3, and 4.
 #[derive(Debug, Clone)]
@@ -261,6 +261,17 @@ impl Trainer {
         &self.backend
     }
 
+    /// Returns the current learning rate of the underlying [`FactoredOptimizer`].
+    pub const fn learning_rate(&self) -> f32 {
+        self.optimizer.learning_rate()
+    }
+
+    /// Updates the learning rate in place while preserving accumulated factored variance
+    /// state across training stages or schedules.
+    pub fn set_learning_rate(&mut self, learning_rate: f32) -> Result<()> {
+        self.optimizer.set_learning_rate(learning_rate)
+    }
+
     /// Executes one full next-token training step over `tokens` (`len >= 2`) dispatched
     /// through the active [`ActiveBackend`] (CPU, iGPU, or GPU).
     pub fn train_step(
@@ -268,66 +279,103 @@ impl Trainer {
         model: &mut AxonModel,
         tokens: &[ResolvedToken],
     ) -> Result<TrainStepReport> {
-        if tokens.len() < 2 {
+        self.train_batch(model, &[tokens])
+    }
+
+    /// Accumulates exact next-token gradients across a slice of sequences in `O(1)` memory
+    /// relative to batch size and applies one factored optimizer step.
+    ///
+    /// Returns [`ErrorCode::EmptySequence`] if `batch` is empty or any sequence has `< 2` tokens.
+    pub fn train_batch(
+        &mut self,
+        model: &mut AxonModel,
+        batch: &[&[ResolvedToken]],
+    ) -> Result<TrainStepReport> {
+        if batch.is_empty() {
             return Err(AxonError::new(ErrorCode::EmptySequence));
         }
 
-        let seq_len = tokens.len();
-        let pred_count = seq_len - 1;
-        let inv_n = 1.0 / (pred_count as f32);
+        let mut total_preds = 0usize;
+        for seq in batch {
+            if seq.len() < 2 {
+                return Err(AxonError::new(ErrorCode::EmptySequence));
+            }
+            total_preds += seq.len() - 1;
+        }
+
+        let inv_n = 1.0 / (total_preds as f32);
         let dim = model.config.model_dim();
+        let half_dim = model.config.half_dim();
+        let rank = model.config.rank;
+        let num_layers = model.config.num_layers;
 
-        let xs = model.encoder.encode_sequence(tokens)?;
-        let (final_ys, traces) =
-            model
-                .stack
-                .forward_sequence_with_backend(&xs, tokens, &self.backend)?;
+        let mut acc_head = HeadGrads::zeros(dim);
+        let mut acc_layers: Vec<LayerGrads> = (0..num_layers)
+            .map(|_| LayerGrads::zeros(half_dim, rank))
+            .collect();
+        let mut acc_mod = ModulationGrads::new(dim)?;
 
-        let mut head_grads = HeadGrads::zeros(dim);
-        let mut d_ys = vec![vec![0.0f32; dim]; seq_len];
         let mut total_loss = 0.0f32;
         let mut total_bit_loss = 0.0f32;
         let mut total_r_loss = 0.0f32;
 
-        for t in 0..pred_count {
-            let target = &tokens[t + 1].coord;
-            let (loss_out, mut dy_t) = model.head.loss_and_backward_with_backend(
-                &final_ys[t],
-                target,
-                &mut head_grads,
+        for &tokens in batch {
+            let seq_len = tokens.len();
+            let pred_count = seq_len - 1;
+
+            let xs = model.encoder.encode_sequence(tokens)?;
+            let (final_ys, traces) =
+                model
+                    .stack
+                    .forward_sequence_with_backend(&xs, tokens, &self.backend)?;
+
+            let mut d_ys = vec![vec![0.0f32; dim]; seq_len];
+            for t in 0..pred_count {
+                let target = &tokens[t + 1].coord;
+                let (loss_out, mut dy_t) = model.head.loss_and_backward_with_backend(
+                    &final_ys[t],
+                    target,
+                    &mut acc_head,
+                    &self.backend,
+                )?;
+                total_loss += loss_out.total;
+                total_bit_loss += loss_out.bit_loss;
+                total_r_loss += loss_out.r_loss;
+                for v in &mut dy_t {
+                    *v *= inv_n;
+                }
+                d_ys[t] = dy_t;
+            }
+
+            let (d_xs, seq_layer_grads) = backward_stack_with_backend(
+                &model.stack,
+                &final_ys,
+                &d_ys,
+                &traces,
+                model.config.k_max,
                 &self.backend,
             )?;
-            total_loss += loss_out.total;
-            total_bit_loss += loss_out.bit_loss;
-            total_r_loss += loss_out.r_loss;
-            for v in &mut dy_t {
-                *v *= inv_n;
+
+            for (acc, seq_g) in acc_layers.iter_mut().zip(seq_layer_grads.iter()) {
+                acc.add_scaled(seq_g, 1.0)?;
             }
-            d_ys[t] = dy_t;
+
+            let seq_mod_grads = model.encoder.backward_sequence(tokens, &d_xs)?;
+            acc_mod.add_scaled(&seq_mod_grads, 1.0)?;
         }
 
-        scale_head_grads(&mut head_grads, inv_n);
+        scale_head_grads(&mut acc_head, inv_n);
 
-        let (d_xs, layer_grads) = backward_stack_with_backend(
-            &model.stack,
-            &final_ys,
-            &d_ys,
-            &traces,
-            model.config.k_max,
-            &self.backend,
-        )?;
-
-        let mod_grads = model.encoder.backward_sequence(tokens, &d_xs)?;
-        let active_categories = mod_grads.d_gamma().len();
-        let active_subcategories = mod_grads.d_beta().len();
+        let active_categories = acc_mod.d_gamma().len();
+        let active_subcategories = acc_mod.d_beta().len();
 
         self.optimizer.step(
             model.encoder.modulation_mut(),
             &mut model.stack,
             model.head.projection_mut(),
-            &mod_grads,
-            &layer_grads,
-            &head_grads,
+            &acc_mod,
+            &acc_layers,
+            &acc_head,
         )?;
 
         Ok(TrainStepReport {
