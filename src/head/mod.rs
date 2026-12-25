@@ -14,7 +14,7 @@ pub use decode::{
     DecodeOptions, DecodedPrediction, binarize_logits, bipolar_margin_score, decode_prediction,
     decode_prediction_with_options,
 };
-pub use loss::{LossOutput, hybrid_loss};
+pub use loss::{LossOutput, SPACE_LOSS_WEIGHT, hybrid_loss, hybrid_loss_with_space};
 pub use projection::{CrossHead, HeadGrads, HeadPrediction};
 
 /// High-level Phase 4 orchestrator wrapping [`CrossHead`], hybrid loss hyperparameters,
@@ -96,10 +96,40 @@ impl OutputHead {
     ) -> Result<(LossOutput, Vec<f32>)> {
         let pred = self.projection.forward_with_backend(y, backend)?;
         let loss_out = hybrid_loss(&pred, target, self.lambda, self.huber_delta)?;
-        let dy = self.projection.backward_with_backend(
+        let dy = self.projection.backward_with_space_and_backend(
             y,
             &loss_out.d_p_bit,
             loss_out.d_p_r,
+            loss_out.d_p_space,
+            grads,
+            backend,
+        )?;
+        Ok((loss_out, dy))
+    }
+
+    /// Runs forward projection, full 66-D hybrid loss (including structural `leading_space`),
+    /// and backward projection dispatching through `backend`.
+    pub fn loss_and_backward_with_space_and_backend(
+        &self,
+        y: &[f32],
+        target: &SenseCoord,
+        target_leading_space: bool,
+        grads: &mut HeadGrads,
+        backend: &dyn ComputeBackend,
+    ) -> Result<(LossOutput, Vec<f32>)> {
+        let pred = self.projection.forward_with_backend(y, backend)?;
+        let loss_out = hybrid_loss_with_space(
+            &pred,
+            target,
+            target_leading_space,
+            self.lambda,
+            self.huber_delta,
+        )?;
+        let dy = self.projection.backward_with_space_and_backend(
+            y,
+            &loss_out.d_p_bit,
+            loss_out.d_p_r,
+            loss_out.d_p_space,
             grads,
             backend,
         )?;

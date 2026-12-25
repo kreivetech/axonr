@@ -14,6 +14,7 @@ fn make_token(cat: u16, sub: u16, r: f32, mask: u64) -> ResolvedToken {
     ResolvedToken {
         coord: SenseCoord::new(cat, sub, r, mask).expect("valid coord"),
         confidence: 1.0,
+        leading_space: false,
     }
 }
 

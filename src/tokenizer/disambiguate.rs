@@ -51,6 +51,7 @@ fn resolve_position(
         return Ok(ResolvedToken {
             coord: candidates[0].coord,
             confidence: 1.0,
+            leading_space: false,
         });
     }
 
@@ -101,6 +102,7 @@ fn resolve_position(
     Ok(ResolvedToken {
         coord: candidates[best_idx].coord,
         confidence,
+        leading_space: false,
     })
 }
 

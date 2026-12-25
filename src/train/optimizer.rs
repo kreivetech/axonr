@@ -207,6 +207,8 @@ struct HeadOptimState {
     d_bit: VectorRmsState,
     w_r: VectorRmsState,
     d_r: VectorRmsState,
+    w_space: VectorRmsState,
+    d_space: VectorRmsState,
 }
 
 impl HeadOptimState {
@@ -216,6 +218,8 @@ impl HeadOptimState {
             d_bit: VectorRmsState::new(BITMASK_BITS),
             w_r: VectorRmsState::new(dim),
             d_r: VectorRmsState::new(1),
+            w_space: VectorRmsState::new(dim),
+            d_space: VectorRmsState::new(1),
         })
     }
 
@@ -226,6 +230,12 @@ impl HeadOptimState {
         let mut dr_slice = [head.d_r];
         self.d_r.step(&mut dr_slice, &[grads.d_d_r], cfg, None)?;
         head.d_r = dr_slice[0];
+        self.w_space
+            .step(&mut head.w_space, &grads.d_w_space, cfg, None)?;
+        let mut ds_slice = [head.d_space];
+        self.d_space
+            .step(&mut ds_slice, &[grads.d_d_space], cfg, None)?;
+        head.d_space = ds_slice[0];
         Ok(())
     }
 }

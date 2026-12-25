@@ -77,6 +77,12 @@ pub struct ResolvedToken {
     pub coord: SenseCoord,
     /// Normalized contextual confidence `alpha_tilde_t^*` in `(0.0, 1.0]`.
     pub confidence: f32,
+    /// Structural single-space flag (`true` when preceded by a single space, `false` when
+    /// attached directly to the previous token or at sequence start).
+    ///
+    /// Kept outside [`SenseCoord`] so `"water"` and `" water"` always share the exact same
+    /// category, subcategory, bitmask, fine coordinate `r`, and cached `h_t`.
+    pub leading_space: bool,
 }
 
 /// Computes the hybrid CPU proximity metric `Prox(a, b)` in `[0.0, 1.0]`.

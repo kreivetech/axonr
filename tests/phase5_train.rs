@@ -124,6 +124,7 @@ fn end_to_end_cpu_training_converges_and_decodes_multilingually() {
     assert!(b_unused.iter().all(|&v| v == 0.0));
 
     // Predict next word after "cat drinks" directly in English AND translated into Portuguese
+    // including the learned structural leading_space flag (" water" / " água")
     let prompt = &tokens[..2];
     let pred_en = model
         .decode_next(prompt, tok.lexicon(), "en")
@@ -133,7 +134,10 @@ fn end_to_end_cpu_training_converges_and_decodes_multilingually() {
         .expect("decode pt");
 
     assert_eq!(pred_en.term, "water");
+    assert!(pred_en.leading_space);
+    assert_eq!(pred_en.format_piece(), " water");
     assert_eq!(pred_pt.term, "água");
+    assert!(pred_pt.leading_space);
 }
 
 #[test]
@@ -152,6 +156,7 @@ fn full_sequence_reverse_scan_propagates_gradients_beyond_sixteen_tokens() {
             coord: SenseCoord::new(1, 1, ((t % 10) as f32) * 0.09, 0x00FF_00FF_0000_0001)
                 .expect("coord"),
             confidence: 1.0,
+            leading_space: t > 0,
         })
         .collect();
 
@@ -210,6 +215,7 @@ fn short_sequence_and_non_finite_gradient_return_sanitized_errors() {
     let one_token = [ResolvedToken {
         coord: SenseCoord::new(0, 0, 0.5, 1).expect("c"),
         confidence: 1.0,
+        leading_space: false,
     }];
     let err = trainer
         .train_step(&mut model, &one_token)
@@ -429,14 +435,11 @@ fn incremental_generation_session_matches_full_sequence_predict_next_exactly() {
         ..ModelConfig::default()
     };
     let lex = build_training_lexicon();
-    let mut tok = HybridTokenizer::new(lex, &model_cfg, DEFAULT_SIMILARITY_THRESHOLD)
-        .expect("tok")
-        .with_whitespace_tokens(true)
-        .expect("ws");
+    let mut tok = HybridTokenizer::new(lex, &model_cfg, DEFAULT_SIMILARITY_THRESHOLD).expect("tok");
     let tokens = tok
         .tokenize("en", "cat drinks water.\ncat drinks")
         .expect("tokens");
-    assert!(tokens.len() >= 8);
+    assert!(tokens.len() >= 6);
 
     let mut model = AxonModel::new(
         model_cfg,

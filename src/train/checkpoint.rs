@@ -16,8 +16,8 @@ use crate::train::AxonModel;
 /// Four-byte magic header identifying an `axonr` binary checkpoint.
 pub const CHECKPOINT_MAGIC: &[u8; 4] = b"AXON";
 
-/// Binary checkpoint schema version.
-pub const CHECKPOINT_VERSION: u32 = 1;
+/// Binary checkpoint schema version (`v2` includes the 66-D `w_space`/`d_space` head channel).
+pub const CHECKPOINT_VERSION: u32 = 2;
 
 /// Writes `model` to a standalone compact little-endian binary `.axon` file.
 pub fn save_checkpoint(model: &AxonModel, path: &Path) -> Result<()> {
@@ -66,6 +66,8 @@ pub fn save_checkpoint(model: &AxonModel, path: &Path) -> Result<()> {
     write_f32_slice(&mut w, &proj.d_bit)?;
     write_f32_slice(&mut w, &proj.w_r)?;
     write_f32(&mut w, proj.d_r)?;
+    write_f32_slice(&mut w, &proj.w_space)?;
+    write_f32(&mut w, proj.d_space)?;
 
     w.flush()
         .map_err(|_| AxonError::new(ErrorCode::CheckpointIoFailed))
@@ -85,7 +87,7 @@ pub fn load_checkpoint(path: &Path) -> Result<AxonModel> {
     }
 
     let version = read_u32(&mut r)?;
-    if version != CHECKPOINT_VERSION {
+    if version != 1 && version != CHECKPOINT_VERSION {
         return Err(AxonError::new(ErrorCode::CheckpointFormatInvalid));
     }
 
@@ -135,6 +137,13 @@ pub fn load_checkpoint(path: &Path) -> Result<AxonModel> {
     proj.d_bit.copy_from_slice(&d_bit_vec);
     proj.w_r = read_f32_vec(&mut r, dim)?;
     proj.d_r = read_f32(&mut r)?;
+    if version >= 2 {
+        proj.w_space = read_f32_vec(&mut r, dim)?;
+        proj.d_space = read_f32(&mut r)?;
+    } else {
+        proj.w_space = vec![0.0; dim];
+        proj.d_space = 0.0;
+    }
     let head = OutputHead::from_projection(&config, proj)?;
 
     Ok(AxonModel::from_parts(config, encoder, stack, head))

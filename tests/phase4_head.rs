@@ -1,6 +1,6 @@
 use axonr::head::{
     CrossHead, DecodeOptions, HeadGrads, HeadPrediction, OutputHead, decode_prediction,
-    decode_prediction_with_options, hybrid_loss,
+    decode_prediction_with_options, hybrid_loss, hybrid_loss_with_space,
 };
 use axonr::tokenizer::{Lexicon, SenseCandidate, SenseCoord};
 use axonr::{AxonError, BITMASK_BITS, ErrorCode, ModelConfig};
@@ -20,14 +20,21 @@ fn perfect_margin_prediction_yields_exact_zero_loss_and_gradient() {
     let pred = HeadPrediction {
         bit_logits,
         r_pred: target.coord,
+        space_logit: 1.5,
     };
     let out = hybrid_loss(&pred, &target, 0.75, 0.1).expect("loss");
 
     assert_eq!(out.total, 0.0);
     assert_eq!(out.bit_loss, 0.0);
     assert_eq!(out.r_loss, 0.0);
+    assert_eq!(out.space_loss, 0.0);
     assert_eq!(out.d_p_r, 0.0);
+    assert_eq!(out.d_p_space, 0.0);
     assert!(out.d_p_bit.iter().all(|&g| g == 0.0));
+
+    let out_sp = hybrid_loss_with_space(&pred, &target, true, 0.75, 0.1).expect("space loss");
+    assert_eq!(out_sp.total, 0.0);
+    assert_eq!(out_sp.d_p_space, 0.0);
 }
 
 #[test]
@@ -39,6 +46,7 @@ fn wrong_sign_bit_has_strong_nonzero_gradient_with_no_dead_zone() {
     let pred = HeadPrediction {
         bit_logits,
         r_pred: 0.7, // |err| = 0.5 > delta = 0.1 (linear Huber regime)
+        space_logit: -0.5,
     };
     let out = hybrid_loss(&pred, &target, 0.75, 0.1).expect("loss");
 
@@ -156,6 +164,7 @@ fn popcnt_and_binary_search_decode_translates_directly_across_languages() {
     let pred = HeadPrediction {
         bit_logits,
         r_pred: 0.53,
+        space_logit: 0.75,
     };
 
     let dec_en = decode_prediction(&pred, &lex, "en").expect("decode en");
@@ -163,6 +172,8 @@ fn popcnt_and_binary_search_decode_translates_directly_across_languages() {
 
     assert_eq!(dec_en.subcategory, sub_liq);
     assert_eq!(dec_en.term, "milk");
+    assert!(dec_en.leading_space);
+    assert_eq!(dec_en.format_piece(), " milk");
     assert_eq!(dec_pt.term, "leite");
     assert!(dec_en.jaccard_score > 0.9);
 }
@@ -173,6 +184,7 @@ fn invalid_prediction_and_empty_decode_return_sanitized_errors() {
     let bad_pred = HeadPrediction {
         bit_logits: [0.0; BITMASK_BITS],
         r_pred: f32::NAN,
+        space_logit: 0.0,
     };
     let err_loss = hybrid_loss(&bad_pred, &target, 0.75, 0.1).expect_err("nan");
     assert_eq!(err_loss, AxonError::new(ErrorCode::InvalidPredictionShape));
@@ -185,6 +197,7 @@ fn invalid_prediction_and_empty_decode_return_sanitized_errors() {
     let ok_pred = HeadPrediction {
         bit_logits: [0.1; BITMASK_BITS],
         r_pred: 0.5,
+        space_logit: -0.5,
     };
     let err_dec = decode_prediction(&ok_pred, &empty_lex, "en").expect_err("empty");
     assert_eq!(err_dec, AxonError::new(ErrorCode::DecodeFailed));
@@ -241,11 +254,14 @@ fn bipolar_margin_decoding_respects_confidence_and_damps_repetition() {
     let pred = HeadPrediction {
         bit_logits,
         r_pred: 0.51,
+        space_logit: -0.4,
     };
 
     let dec = decode_prediction(&pred, &lex, "en").expect("margin decode");
     assert_eq!(dec.subcategory, sub_a);
     assert_eq!(dec.term, "stream");
+    assert!(!dec.leading_space);
+    assert_eq!(dec.format_piece(), "stream");
     assert!(dec.margin_score > 0.90);
 
     // Linear repetition damping shifts deterministically away from recently emitted "stream"
@@ -260,4 +276,58 @@ fn bipolar_margin_decoding_respects_confidence_and_damps_repetition() {
             .expect("damped decode");
     assert_ne!(dec_damped.term, "stream");
     assert_ne!(dec_damped.term, "river");
+}
+
+#[test]
+fn space_channel_gradients_match_finite_differences() {
+    use axonr::backend::CpuBackend;
+
+    let cfg = ModelConfig::default();
+    let dim = cfg.model_dim();
+    let head = OutputHead::new(&cfg, 99).expect("head");
+    let target = SenseCoord::new(1, 2, 0.40, 0xAAAA_5555_FFFF_0000).expect("target");
+    let y: Vec<f32> = (0..dim).map(|j| ((j as f32) * 0.23).cos() * 0.5).collect();
+
+    let mut grads = HeadGrads::zeros(dim);
+    let (_, dy) = head
+        .loss_and_backward_with_space_and_backend(
+            &y,
+            &target,
+            true,
+            &mut grads,
+            &CpuBackend::single_thread(),
+        )
+        .expect("loss_and_backward_with_space");
+
+    let eval_with = |proj: &CrossHead, input: &[f32]| -> f32 {
+        let p = proj.forward(input).expect("fwd");
+        hybrid_loss_with_space(&p, &target, true, cfg.lambda, cfg.huber_delta)
+            .expect("loss")
+            .total
+    };
+
+    let eps = 1e-3_f32;
+    for j in [0usize, 17, 45, 79] {
+        let mut y_p = y.clone();
+        let mut y_m = y.clone();
+        y_p[j] += eps;
+        y_m[j] -= eps;
+        let num_dy = (eval_with(head.projection(), &y_p) - eval_with(head.projection(), &y_m))
+            / (2.0 * eps);
+        assert!((dy[j] - num_dy).abs() < 1e-3);
+
+        let mut wp = head.projection().clone();
+        let mut wm = head.projection().clone();
+        wp.w_space[j] += eps;
+        wm.w_space[j] -= eps;
+        let num_ws = (eval_with(&wp, &y) - eval_with(&wm, &y)) / (2.0 * eps);
+        assert!((grads.d_w_space[j] - num_ws).abs() < 1e-3);
+    }
+
+    let mut bp = head.projection().clone();
+    let mut bm = head.projection().clone();
+    bp.d_space += eps;
+    bm.d_space -= eps;
+    let num_ds = (eval_with(&bp, &y) - eval_with(&bm, &y)) / (2.0 * eps);
+    assert!((grads.d_d_space - num_ds).abs() < 1e-3);
 }

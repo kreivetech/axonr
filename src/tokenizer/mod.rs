@@ -1,6 +1,6 @@
 //! Phase 1: Hybrid proximity tokenizer with dynamic categories, subcategories,
 //! 64-bit semantic bitmasks, multilingual alignment, `O(1)` ASCII symbol/whitespace
-//! pointer caching, and Top-1 collapsed 16-byte output.
+//! pointer caching, structural `leading_space` preservation, and Top-1 collapsed output.
 
 pub mod disambiguate;
 pub mod io;
@@ -25,19 +25,29 @@ pub const DEFAULT_SIMILARITY_THRESHOLD: f32 = 0.75;
 
 const MAX_RESOLVE_CACHE_ENTRIES: usize = 32_768;
 
+/// A single lexical segment produced by [`segment_text`] carrying its structural
+/// `leading_space` flag without duplicating dictionary words or doubling sequence length `T`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentedPiece<'a> {
+    /// Underlying text slice (word, composite identifier, symbol, `\n`, `\t`, or extra space).
+    pub text: &'a str,
+    /// `true` when preceded by a single space in the source text; `false` when attached.
+    pub leading_space: bool,
+}
+
 /// Phase 1 hybrid tokenizer orchestrator.
 ///
 /// Combines a dynamic English-anchored [`Lexicon`] (words, symbols, and whitespace),
 /// `O(1)` direct pointer caching for repeated ASCII symbols/whitespace and resolved terms,
-/// orthographic proximity with natural composite subcategory creation, and local-window
-/// Top-1 disambiguation.
+/// structural `leading_space` tracking (always active by default, zero vocabulary
+/// duplication), orthographic proximity with natural composite subcategory creation, and
+/// local-window Top-1 disambiguation.
 #[derive(Debug, Clone)]
 pub struct HybridTokenizer {
     lexicon: Lexicon,
     lambda: f32,
     window: usize,
     similarity_threshold: f32,
-    preserve_whitespace: bool,
     ascii_fast_cache: [Option<ResolvedToken>; 128],
     resolve_cache: HashMap<(String, String), Vec<SenseCandidate>>,
 }
@@ -56,7 +66,6 @@ impl HybridTokenizer {
             lambda: config.lambda,
             window: config.disambiguate_window,
             similarity_threshold,
-            preserve_whitespace: false,
             ascii_fast_cache,
             resolve_cache: HashMap::new(),
         })
@@ -73,30 +82,6 @@ impl HybridTokenizer {
     pub fn from_lexicon_dir(dir: impl AsRef<Path>, config: &ModelConfig) -> Result<Self> {
         let lexicon = Lexicon::load_dir(dir)?;
         Self::new(lexicon, config, DEFAULT_SIMILARITY_THRESHOLD)
-    }
-
-    /// Enables or disables explicit whitespace tokens (`" "`, `"\n"`, `"\t"`) via builder style.
-    ///
-    /// When enabled, automatically ensures whitespace entries exist in the `"en"` lexicon
-    /// and populates the `O(1)` ASCII direct pointer cache.
-    pub fn with_whitespace_tokens(mut self, enabled: bool) -> Result<Self> {
-        self.set_preserve_whitespace(enabled)?;
-        Ok(self)
-    }
-
-    /// Toggles explicit whitespace token emission (`" "`, `"\n"`, `"\t"`).
-    pub fn set_preserve_whitespace(&mut self, enabled: bool) -> Result<()> {
-        if enabled {
-            self.lexicon.ensure_whitespace_symbols()?;
-            self.refresh_caches();
-        }
-        self.preserve_whitespace = enabled;
-        Ok(())
-    }
-
-    /// Returns whether explicit whitespace tokens are emitted by [`Self::tokenize`].
-    pub const fn preserve_whitespace(&self) -> bool {
-        self.preserve_whitespace
     }
 
     /// Rebuilds the `O(1)` ASCII symbol/whitespace pointer table and clears the term cache
@@ -132,64 +117,52 @@ impl HybridTokenizer {
         &mut self.lexicon
     }
 
-    /// Tokenizes input text in language `lang` into Top-1 collapsed 16-byte
-    /// [`ResolvedToken`] coordinates, using `self.preserve_whitespace` mode.
+    /// Tokenizes input text in language `lang` into Top-1 collapsed [`ResolvedToken`]s.
     ///
-    /// Separates outer boundary punctuation cleanly (`"lily."` -> `"lily"` + `"."`) while
-    /// preserving internal composites (`"userName"`, `"user_name"`, `"don't"`, `"90-60=30"`).
+    /// Always preserves exact spacing structure:
+    /// - Single spaces between tokens set `leading_space = true` on the following token
+    ///   without duplicating dictionary entries or doubling sequence length `T`.
+    /// - Newlines (`"\n"`), tabs (`"\t"`), and extra indentation spaces emit explicit
+    ///   `"symbol" / "whitespace"` tokens via `O(1)` ASCII pointer lookup.
+    /// - Outer punctuation splits cleanly (`"lily."` -> `"lily"`, `"."`) while preserving
+    ///   internal composites (`"userName"`, `"user_name"`, `"don't"`, `"90-60=30"`).
     pub fn tokenize(&mut self, lang: &str, text: &str) -> Result<Vec<ResolvedToken>> {
-        self.tokenize_mode(lang, text, self.preserve_whitespace)
-    }
-
-    /// Tokenizes input text explicitly emitting `" "`, `"\n"`, and `"\t"` tokens via `O(1)`
-    /// direct pointer lookup, ensuring whitespace symbols exist in the lexicon.
-    pub fn tokenize_with_whitespace(
-        &mut self,
-        lang: &str,
-        text: &str,
-    ) -> Result<Vec<ResolvedToken>> {
-        if self.fast_ascii_token(' ').is_none()
-            || self.fast_ascii_token('\n').is_none()
-            || self.fast_ascii_token('\t').is_none()
-        {
-            self.lexicon.ensure_whitespace_symbols()?;
-            self.refresh_caches();
-        }
-        self.tokenize_mode(lang, text, true)
-    }
-
-    fn tokenize_mode(
-        &mut self,
-        lang: &str,
-        text: &str,
-        emit_whitespace: bool,
-    ) -> Result<Vec<ResolvedToken>> {
-        let pieces = segment_text(text, emit_whitespace);
+        let pieces = segment_text(text);
         if pieces.is_empty() {
             return Err(AxonError::new(ErrorCode::EmptyInput));
         }
 
         let lang_norm = lang.to_lowercase();
-        let mut slot_kinds: Vec<SlotKind> = Vec::with_capacity(pieces.len());
+        let mut slot_kinds: Vec<(SlotKind, bool)> = Vec::with_capacity(pieces.len());
         let mut non_ws_candidates: Vec<Vec<SenseCandidate>> = Vec::with_capacity(pieces.len());
 
         for piece in pieces {
-            if let Some(ws_tok) = fast_whitespace_token(&self.ascii_fast_cache, piece) {
-                slot_kinds.push(SlotKind::Direct(ws_tok));
+            if is_explicit_whitespace(piece.text) {
+                let ws_tok = if let Some(cached) =
+                    fast_whitespace_token(&self.ascii_fast_cache, piece.text)
+                {
+                    cached
+                } else {
+                    self.lexicon.ensure_whitespace_symbols()?;
+                    self.refresh_caches();
+                    fast_whitespace_token(&self.ascii_fast_cache, piece.text)
+                        .ok_or_else(|| AxonError::new(ErrorCode::LexiconLookupFailed))?
+                };
+                slot_kinds.push((SlotKind::Direct(ws_tok), piece.leading_space));
                 continue;
             }
 
-            if let Some(sym_tok) = fast_single_ascii_token(&self.ascii_fast_cache, piece) {
+            if let Some(sym_tok) = fast_single_ascii_token(&self.ascii_fast_cache, piece.text) {
                 let idx = non_ws_candidates.len();
                 non_ws_candidates.push(vec![SenseCandidate {
                     coord: sym_tok.coord,
                     prior: 1.0,
                 }]);
-                slot_kinds.push(SlotKind::Disambiguated(idx));
+                slot_kinds.push((SlotKind::Disambiguated(idx), piece.leading_space));
                 continue;
             }
 
-            let key = piece.to_lowercase();
+            let key = piece.text.to_lowercase();
             let candidates =
                 if let Some(cached) = self.resolve_cache.get(&(lang_norm.clone(), key.clone())) {
                     cached.clone()
@@ -197,7 +170,7 @@ impl HybridTokenizer {
                     let resolved = resolve_term_candidates(
                         &mut self.lexicon,
                         &lang_norm,
-                        piece,
+                        piece.text,
                         self.similarity_threshold,
                     )?;
                     if self.resolve_cache.len() < MAX_RESOLVE_CACHE_ENTRIES {
@@ -209,10 +182,11 @@ impl HybridTokenizer {
 
             let idx = non_ws_candidates.len();
             non_ws_candidates.push(candidates);
-            slot_kinds.push(SlotKind::Disambiguated(idx));
+            slot_kinds.push((SlotKind::Disambiguated(idx), piece.leading_space));
         }
 
-        // Disambiguate non-whitespace tokens so whitespace never dilutes context windows
+        // Disambiguate non-whitespace tokens so explicit newlines/tabs/indentation never
+        // dilute contextual neighbor windows.
         let resolved_non_ws = if non_ws_candidates.is_empty() {
             Vec::new()
         } else {
@@ -220,17 +194,16 @@ impl HybridTokenizer {
         };
 
         let mut output = Vec::with_capacity(slot_kinds.len());
-        for kind in slot_kinds {
-            match kind {
-                SlotKind::Direct(tok) => output.push(tok),
-                SlotKind::Disambiguated(idx) => {
-                    let tok = resolved_non_ws
-                        .get(idx)
-                        .copied()
-                        .ok_or_else(|| AxonError::new(ErrorCode::LexiconLookupFailed))?;
-                    output.push(tok);
-                }
-            }
+        for (kind, leading_space) in slot_kinds {
+            let mut tok = match kind {
+                SlotKind::Direct(t) => t,
+                SlotKind::Disambiguated(idx) => resolved_non_ws
+                    .get(idx)
+                    .copied()
+                    .ok_or_else(|| AxonError::new(ErrorCode::LexiconLookupFailed))?,
+            };
+            tok.leading_space = leading_space;
+            output.push(tok);
         }
 
         Ok(output)
@@ -258,10 +231,17 @@ fn build_ascii_fast_cache(lexicon: &Lexicon) -> [Option<ResolvedToken>; 128] {
             table[byte as usize] = Some(ResolvedToken {
                 coord: senses[0].coord,
                 confidence: 1.0,
+                leading_space: false,
             });
         }
     }
     table
+}
+
+#[inline]
+fn is_explicit_whitespace(piece: &str) -> bool {
+    let bytes = piece.as_bytes();
+    bytes.len() == 1 && matches!(bytes[0], b' ' | b'\n' | b'\t')
 }
 
 #[inline]
@@ -288,16 +268,25 @@ fn fast_single_ascii_token(
     None
 }
 
-/// Segments raw text into lexical pieces while preserving internal composites
-/// (`userName`, `user_name`, `don't`, `90-60=30`) and cleanly splitting outer
-/// boundary punctuation (`"lily."` -> `["lily", "."]`, `"$100"` -> `["$", "100"]`).
-///
-/// When `emit_whitespace` is `true`, emits `" "`, `"\n"`, and `"\t"` tokens explicitly.
-pub fn segment_text(text: &str, emit_whitespace: bool) -> Vec<&str> {
+/// Segments raw text into lossless [`SegmentedPiece`] slices:
+/// - Returns empty when `text` contains only whitespace.
+/// - Single spaces attach as `leading_space = true` on the next non-whitespace token.
+/// - Consecutive spaces (e.g. code indentation `"    x"`) emit explicit `" "` tokens for
+///   extra spaces plus `leading_space = true` on `"x"`.
+/// - Newlines (`"\n"`) and tabs (`"\t"`) always emit explicit tokens.
+/// - Outer boundary punctuation splits cleanly (`"lily."` -> `"lily"` + `"."`, `"$100"` ->
+///   `"$"` + `"100"`) while internal composites (`"userName"`, `"user_name"`, `"don't"`,
+///   `"90-60=30"`) remain intact.
+pub fn segment_text(text: &str) -> Vec<SegmentedPiece<'_>> {
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+
     let mut out = Vec::new();
     let bytes = text.as_bytes();
     let n = bytes.len();
     let mut i = 0usize;
+    let mut pending_space = false;
 
     while i < n {
         let b = bytes[i];
@@ -305,22 +294,46 @@ pub fn segment_text(text: &str, emit_whitespace: bool) -> Vec<&str> {
             i += 1;
             continue;
         }
-        if b == b' ' || b == b'\n' || b == b'\t' {
-            if emit_whitespace {
-                out.push(&text[i..i + 1]);
+        if b == b' ' {
+            if pending_space {
+                out.push(SegmentedPiece {
+                    text: " ",
+                    leading_space: false,
+                });
+            } else {
+                pending_space = true;
             }
             i += 1;
             continue;
         }
+        if b == b'\n' || b == b'\t' {
+            if pending_space {
+                out.push(SegmentedPiece {
+                    text: " ",
+                    leading_space: false,
+                });
+                pending_space = false;
+            }
+            out.push(SegmentedPiece {
+                text: &text[i..i + 1],
+                leading_space: false,
+            });
+            i += 1;
+            continue;
+        }
 
-        // Check non-ASCII whitespace safely
         let rest = &text[i..];
         let Some(first_ch) = rest.chars().next() else {
             break;
         };
         if first_ch.is_whitespace() {
-            if emit_whitespace {
-                out.push(" ");
+            if pending_space {
+                out.push(SegmentedPiece {
+                    text: " ",
+                    leading_space: false,
+                });
+            } else {
+                pending_space = true;
             }
             i += first_ch.len_utf8();
             continue;
@@ -338,7 +351,15 @@ pub fn segment_text(text: &str, emit_whitespace: bool) -> Vec<&str> {
             i += ch.len_utf8();
         }
         let chunk = &text[start..i];
-        split_outer_punctuation(chunk, &mut out);
+        split_outer_punctuation(chunk, pending_space, &mut out);
+        pending_space = false;
+    }
+
+    if pending_space {
+        out.push(SegmentedPiece {
+            text: " ",
+            leading_space: false,
+        });
     }
 
     out
@@ -346,11 +367,16 @@ pub fn segment_text(text: &str, emit_whitespace: bool) -> Vec<&str> {
 
 /// Separates leading and trailing non-alphanumeric punctuation from `chunk` while leaving
 /// internal composites (`user_name`, `don't`, `90-60=30`, `3.14`) intact.
-fn split_outer_punctuation<'a>(chunk: &'a str, out: &mut Vec<&'a str>) {
+///
+/// Only the first emitted piece of `chunk` receives `leading_space`.
+fn split_outer_punctuation<'a>(
+    chunk: &'a str,
+    mut leading_space: bool,
+    out: &mut Vec<SegmentedPiece<'a>>,
+) {
     let mut start = 0usize;
     let mut end = chunk.len();
 
-    // Emit leading punctuation one character at a time
     while start < end {
         let Some(ch) = chunk[start..end].chars().next() else {
             break;
@@ -359,7 +385,11 @@ fn split_outer_punctuation<'a>(chunk: &'a str, out: &mut Vec<&'a str>) {
             break;
         }
         let next = start + ch.len_utf8();
-        out.push(&chunk[start..next]);
+        out.push(SegmentedPiece {
+            text: &chunk[start..next],
+            leading_space,
+        });
+        leading_space = false;
         start = next;
     }
 
@@ -367,7 +397,6 @@ fn split_outer_punctuation<'a>(chunk: &'a str, out: &mut Vec<&'a str>) {
         return;
     }
 
-    // Collect trailing punctuation slices (reversed, then pushed in order after core)
     let mut trailing: Vec<&'a str> = Vec::new();
     while end > start {
         let Some(ch) = chunk[start..end].chars().next_back() else {
@@ -382,9 +411,17 @@ fn split_outer_punctuation<'a>(chunk: &'a str, out: &mut Vec<&'a str>) {
     }
 
     if start < end {
-        out.push(&chunk[start..end]);
+        out.push(SegmentedPiece {
+            text: &chunk[start..end],
+            leading_space,
+        });
+        leading_space = false;
     }
     for tok in trailing.into_iter().rev() {
-        out.push(tok);
+        out.push(SegmentedPiece {
+            text: tok,
+            leading_space,
+        });
+        leading_space = false;
     }
 }

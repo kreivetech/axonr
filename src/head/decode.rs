@@ -54,11 +54,13 @@ impl DecodeOptions {
     }
 }
 
-/// Decoded lexical output produced from a 65-D [`HeadPrediction`].
+/// Decoded lexical output produced from a 66-D [`HeadPrediction`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedPrediction {
     /// Nearest term in the requested `target_lang`.
     pub term: String,
+    /// Predicted structural leading-space flag (`true` prepends a single space).
+    pub leading_space: bool,
     /// Winning subcategory identifier `s*`.
     pub subcategory: u16,
     /// Binarized 64-bit signature `b_hat`.
@@ -69,6 +71,21 @@ pub struct DecodedPrediction {
     pub jaccard_score: f32,
     /// Confidence-weighted bipolar margin alignment in `[0.0, 1.0]`.
     pub margin_score: f32,
+}
+
+impl DecodedPrediction {
+    /// Formats this decoded token with its predicted structural spacing
+    /// (prepends `" "` when `self.leading_space` is `true`, otherwise returns `self.term`).
+    pub fn format_piece(&self) -> String {
+        if self.leading_space {
+            let mut out = String::with_capacity(self.term.len() + 1);
+            out.push(' ');
+            out.push_str(&self.term);
+            out
+        } else {
+            self.term.clone()
+        }
+    }
 }
 
 /// Binarizes continuous 64-channel logits `p_bit` into a packed `u64` signature
@@ -144,6 +161,7 @@ pub fn decode_prediction_with_options(
     options.validate()?;
 
     if !prediction.r_pred.is_finite()
+        || !prediction.space_logit.is_finite()
         || !prediction.bit_logits.iter().all(|v| v.is_finite())
     {
         return Err(AxonError::new(ErrorCode::InvalidPredictionShape));
@@ -245,6 +263,7 @@ pub fn decode_prediction_with_options(
 
     Ok(DecodedPrediction {
         term,
+        leading_space: prediction.space_logit >= 0.0,
         subcategory: sub_id,
         bitmask: b_hat,
         r_hat,

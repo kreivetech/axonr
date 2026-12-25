@@ -346,9 +346,8 @@ fn balanced_default_symbols_and_composites_never_saturate_popcount() {
 
 #[test]
 fn whitespace_tokens_punctuation_splitting_and_fast_caches_work_end_to_end() {
-    let mut tok = build_multilingual_tokenizer()
-        .with_whitespace_tokens(true)
-        .expect("ws mode");
+    let mut tok = build_multilingual_tokenizer();
+    let subs_before = tok.lexicon().subcategory_count();
 
     // Direct O(1) ASCII pointer cache for space, newline, tab, and punctuation
     let sp = tok.fast_ascii_token(' ').expect("cached space");
@@ -360,23 +359,43 @@ fn whitespace_tokens_punctuation_splitting_and_fast_caches_work_end_to_end() {
     assert_eq!(sp.coord.subcategory, nl.coord.subcategory);
     assert_ne!(sp.coord.coord, nl.coord.coord);
 
-    // Outer punctuation splits cleanly while whitespace tokens are emitted via direct pointers
+    // Structural leading_space is active by default without duplicating subcategories or T:
+    // "water" and " water" share the exact same SenseCoord (same category, subcategory, r, mask).
+    let pair = tok.tokenize("en", "water water").expect("pair");
+    assert_eq!(pair.len(), 2);
+    assert!(!pair[0].leading_space);
+    assert!(pair[1].leading_space);
+    assert_eq!(pair[0].coord, pair[1].coord);
+    assert_eq!(tok.lexicon().subcategory_count(), subs_before);
+
+    // Outer punctuation splits cleanly while newlines emit explicit O(1) tokens
     let seq = tok.tokenize("en", "water.\nbreak").expect("tokenize ws");
     assert_eq!(seq.len(), 4); // water, ., \n, break
-    assert_eq!(seq[1], dot);
-    assert_eq!(seq[2], nl);
+    assert!(!seq[0].leading_space);
+    assert_eq!(seq[1].coord, dot.coord);
+    assert!(!seq[1].leading_space);
+    assert_eq!(seq[2].coord, nl.coord);
+    assert!(!seq[3].leading_space);
 
-    // Polysemy disambiguation remains accurate even with spaces between words
+    // Multi-space code indentation preserves extra spaces as explicit " " tokens + leading_space
+    let indent = tok.tokenize("en", "    break").expect("indent");
+    assert_eq!(indent.len(), 4); // 3 explicit " " tokens + "break" with leading_space=true
+    assert_eq!(indent[0].coord, sp.coord);
+    assert_eq!(indent[1].coord, sp.coord);
+    assert_eq!(indent[2].coord, sp.coord);
+    assert!(indent[3].leading_space);
+
+    // Polysemy disambiguation keeps T=3 and exact leading_space flags
     let fin_ws = tok.tokenize("pt", "banco pagar conta").expect("fin ws");
     let fur_ws = tok.tokenize("pt", "sentar banco praça").expect("fur ws");
-    assert_eq!(fin_ws.len(), 5); // banco, " ", pagar, " ", conta
-    assert_eq!(fin_ws[1], sp);
+    assert_eq!(fin_ws.len(), 3);
+    assert!(!fin_ws[0].leading_space && fin_ws[1].leading_space && fin_ws[2].leading_space);
     assert_eq!(
         tok.lexicon().translate_to_en("banco", fin_ws[0].coord.subcategory),
         Some("bank")
     );
     assert_eq!(
-        tok.lexicon().translate_to_en("banco", fur_ws[2].coord.subcategory),
+        tok.lexicon().translate_to_en("banco", fur_ws[1].coord.subcategory),
         Some("bench")
     );
 

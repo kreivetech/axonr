@@ -14,13 +14,15 @@ use crate::backend::{ComputeBackend, CpuBackend};
 use crate::config::BITMASK_BITS;
 use crate::error::{AxonError, ErrorCode, Result};
 
-/// Raw pre-clip 65-D coordinate prediction emitted by [`CrossHead::forward`].
+/// Raw pre-clip 66-D coordinate prediction emitted by [`CrossHead::forward`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HeadPrediction {
     /// Continuous 64-channel bitmask logits `p_bit` (binarized at `>= 0.0` during inference).
     pub bit_logits: [f32; BITMASK_BITS],
     /// Continuous fine intra-subcategory coordinate prediction `p_r`.
     pub r_pred: f32,
+    /// Structural single leading-space logit `p_space` (`>= 0.0` emits a leading space).
+    pub space_logit: f32,
 }
 
 /// Gradient accumulator matching all trainable parameters of [`CrossHead`].
@@ -34,6 +36,10 @@ pub struct HeadGrads {
     pub d_w_r: Vec<f32>,
     /// Gradient for `d_r` (scalar).
     pub d_d_r: f32,
+    /// Gradient for `w_space` (`d`).
+    pub d_w_space: Vec<f32>,
+    /// Gradient for `d_space` (scalar).
+    pub d_d_space: f32,
 }
 
 impl HeadGrads {
@@ -44,6 +50,8 @@ impl HeadGrads {
             d_d_bit: [0.0; BITMASK_BITS],
             d_w_r: vec![0.0; dim],
             d_d_r: 0.0,
+            d_w_space: vec![0.0; dim],
+            d_d_space: 0.0,
         }
     }
 
@@ -53,10 +61,12 @@ impl HeadGrads {
         self.d_d_bit.fill(0.0);
         self.d_w_r.fill(0.0);
         self.d_d_r = 0.0;
+        self.d_w_space.fill(0.0);
+        self.d_d_space = 0.0;
     }
 }
 
-/// Compact 65-D linear cross projection mapping `y_t in R^d` to `(p_bit, p_r)`.
+/// Compact 66-D linear cross projection mapping `y_t in R^d` to `(p_bit, p_r, p_space)`.
 #[derive(Debug, Clone)]
 pub struct CrossHead {
     dim: usize,
@@ -68,10 +78,14 @@ pub struct CrossHead {
     pub w_r: Vec<f32>,
     /// Fine coordinate bias scalar `d_r`.
     pub d_r: f32,
+    /// Structural leading-space weight vector `w_space` (`dim`).
+    pub w_space: Vec<f32>,
+    /// Structural leading-space bias scalar `d_space`.
+    pub d_space: f32,
 }
 
 impl CrossHead {
-    /// Constructs a deterministically initialized 65-D `CrossHead` for hidden width `dim`.
+    /// Constructs a deterministically initialized 66-D `CrossHead` for hidden width `dim`.
     pub fn new(dim: usize, seed: u64) -> Result<Self> {
         if dim <= BITMASK_BITS {
             return Err(AxonError::new(ErrorCode::InvalidModelDimension));
@@ -83,6 +97,7 @@ impl CrossHead {
             .map(|_| rng.next_signed() * scale)
             .collect();
         let w_r = (0..dim).map(|_| rng.next_signed() * scale).collect();
+        let w_space = (0..dim).map(|_| rng.next_signed() * scale).collect();
 
         Ok(Self {
             dim,
@@ -90,6 +105,8 @@ impl CrossHead {
             d_bit: [0.0; BITMASK_BITS],
             w_r,
             d_r: 0.5,
+            w_space,
+            d_space: 0.0,
         })
     }
 
@@ -98,17 +115,17 @@ impl CrossHead {
         self.dim
     }
 
-    /// Returns total number of scalar trainable parameters (`65 * d + 65`).
+    /// Returns total number of scalar trainable parameters (`66 * d + 66`).
     pub const fn param_count(&self) -> usize {
-        (BITMASK_BITS + 1) * self.dim + BITMASK_BITS + 1
+        (BITMASK_BITS + 2) * self.dim + BITMASK_BITS + 2
     }
 
-    /// Projects `y_t` (`d`) into the 65-D coordinate prediction `(p_bit, p_r)` on CPU.
+    /// Projects `y_t` (`d`) into the 66-D prediction `(p_bit, p_r, p_space)` on CPU.
     pub fn forward(&self, y: &[f32]) -> Result<HeadPrediction> {
         self.forward_with_backend(y, &CpuBackend::single_thread())
     }
 
-    /// Projects `y_t` (`d`) into `(p_bit, p_r)` dispatching `W_bit * y_t` through `backend`.
+    /// Projects `y_t` (`d`) into `(p_bit, p_r, p_space)` dispatching `W_bit * y_t` through `backend`.
     pub fn forward_with_backend(
         &self,
         y: &[f32],
@@ -125,14 +142,22 @@ impl CrossHead {
         }
 
         let mut r_pred = self.d_r;
+        let mut space_logit = self.d_space;
         for j in 0..self.dim {
-            r_pred += self.w_r[j] * y[j];
+            let yj = y[j];
+            r_pred += self.w_r[j] * yj;
+            space_logit += self.w_space[j] * yj;
         }
 
-        Ok(HeadPrediction { bit_logits, r_pred })
+        Ok(HeadPrediction {
+            bit_logits,
+            r_pred,
+            space_logit,
+        })
     }
 
-    /// Accumulates gradients into `grads` and returns upstream input gradient `dy_t` (`d`) on CPU.
+    /// Accumulates gradients into `grads` (with `d_p_space = 0.0`) and returns upstream
+    /// input gradient `dy_t` (`d`) on CPU.
     pub fn backward(
         &self,
         y: &[f32],
@@ -140,11 +165,17 @@ impl CrossHead {
         d_p_r: f32,
         grads: &mut HeadGrads,
     ) -> Result<Vec<f32>> {
-        self.backward_with_backend(y, d_p_bit, d_p_r, grads, &CpuBackend::single_thread())
+        self.backward_with_space_and_backend(
+            y,
+            d_p_bit,
+            d_p_r,
+            0.0,
+            grads,
+            &CpuBackend::single_thread(),
+        )
     }
 
-    /// Accumulates gradients into `grads` and returns `dy_t` (`d`) dispatching matrix ops
-    /// through `backend`.
+    /// Accumulates gradients into `grads` (with `d_p_space = 0.0`) dispatching through `backend`.
     pub fn backward_with_backend(
         &self,
         y: &[f32],
@@ -153,7 +184,24 @@ impl CrossHead {
         grads: &mut HeadGrads,
         backend: &dyn ComputeBackend,
     ) -> Result<Vec<f32>> {
-        if y.len() != self.dim || grads.d_w_r.len() != self.dim {
+        self.backward_with_space_and_backend(y, d_p_bit, d_p_r, 0.0, grads, backend)
+    }
+
+    /// Accumulates all 66-D head gradients `(d_p_bit, d_p_r, d_p_space)` into `grads`
+    /// and returns `dy_t` (`d`) dispatching matrix ops through `backend`.
+    pub fn backward_with_space_and_backend(
+        &self,
+        y: &[f32],
+        d_p_bit: &[f32; BITMASK_BITS],
+        d_p_r: f32,
+        d_p_space: f32,
+        grads: &mut HeadGrads,
+        backend: &dyn ComputeBackend,
+    ) -> Result<Vec<f32>> {
+        if y.len() != self.dim
+            || grads.d_w_r.len() != self.dim
+            || grads.d_w_space.len() != self.dim
+        {
             return Err(AxonError::new(ErrorCode::DimensionMismatch));
         }
 
@@ -170,6 +218,14 @@ impl CrossHead {
             for j in 0..self.dim {
                 grads.d_w_r[j] += d_p_r * y[j];
                 dy[j] += self.w_r[j] * d_p_r;
+            }
+        }
+
+        grads.d_d_space += d_p_space;
+        if d_p_space != 0.0 {
+            for j in 0..self.dim {
+                grads.d_w_space[j] += d_p_space * y[j];
+                dy[j] += self.w_space[j] * d_p_space;
             }
         }
 

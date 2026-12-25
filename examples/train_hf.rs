@@ -14,13 +14,13 @@ use std::path::Path;
 use std::time::Instant;
 
 use axonr::backend::{ActiveBackend, CpuBackend, HardwareDetector};
-use axonr::head::hybrid_loss;
+use axonr::head::{DecodeOptions, hybrid_loss};
 use axonr::tokenizer::{HybridTokenizer, ResolvedToken};
-use axonr::train::{AxonModel, Trainer};
+use axonr::train::{AxonModel, Trainer, algebraic_lr};
 use axonr::{ModelConfig, TrainConfig};
 
 const DATA_DIR: &str = "data";
-const OUT_DIR: &str = "runs/axonr-tiny-chat-v1";
+const DEFAULT_OUT_DIR: &str = "runs/axonr-tiny-chat-v1";
 
 fn read_vm_rss_kb() -> u64 {
     let Ok(status) = fs::read_to_string("/proc/self/status") else {
@@ -130,39 +130,78 @@ fn generate_continuation(
     tok: &mut HybridTokenizer,
     prompt: &str,
     max_new_tokens: usize,
+    decode_opts: &DecodeOptions,
 ) -> String {
-    let Ok(mut tokens) = tok.tokenize("en", prompt) else {
+    let Ok(tokens) = tok.tokenize("en", prompt) else {
         return String::new();
     };
-    let mut generated = Vec::with_capacity(max_new_tokens);
+    let Ok(mut session) = model.start_session() else {
+        return String::new();
+    };
+    let Ok(mut pred) = model.feed_prompt_session(&mut session, &tokens) else {
+        return String::new();
+    };
+
+    let mut recent_terms: Vec<String> = Vec::with_capacity(max_new_tokens);
+    let mut out_text = String::new();
 
     for _ in 0..max_new_tokens {
-        let Ok(dec) = model.decode_next(&tokens, tok.lexicon(), "en") else {
+        let recent_refs: Vec<&str> = recent_terms.iter().map(String::as_str).collect();
+        let Ok(dec) = model.head().decode_with_options(
+            &pred,
+            tok.lexicon(),
+            "en",
+            &recent_refs,
+            decode_opts,
+        ) else {
             break;
         };
-        generated.push(dec.term.clone());
-        let Ok(next_toks) = tok.tokenize("en", &dec.term) else {
-            break;
-        };
-        if let Some(first) = next_toks.first() {
-            tokens.push(*first);
+
+        out_text.push_str(&dec.format_piece());
+        recent_terms.push(dec.term.clone());
+
+        let next_tok = if dec.term.len() == 1
+            && let Some(ch) = dec.term.chars().next()
+            && let Some(mut fast) = tok.fast_ascii_token(ch)
+        {
+            fast.leading_space = dec.leading_space;
+            fast
         } else {
+            let Ok(next_toks) = tok.tokenize("en", &dec.term) else {
+                break;
+            };
+            let Some(mut first) = next_toks.first().copied() else {
+                break;
+            };
+            first.leading_space = dec.leading_space;
+            first
+        };
+
+        let Ok(next_pred) = model.step_session(&mut session, &next_tok) else {
             break;
-        }
+        };
+        pred = next_pred;
     }
 
-    generated.join(" ")
+    out_text
 }
 
 fn main() {
     let start_all = Instant::now();
     let hw = HardwareDetector::new().detect_system();
     let rss_start = read_vm_rss_kb();
+    let out_dir = std::env::var("AXONR_OUT_DIR").unwrap_or_else(|_| DEFAULT_OUT_DIR.to_string());
+    let batch_size: usize = std::env::var("AXONR_BATCH_SIZE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&b| b >= 1)
+        .unwrap_or(4);
+    let resume_dir = std::env::var("AXONR_RESUME_DIR").ok();
 
     println!("=== axonr Real Training Benchmark ===");
     println!(
-        "Hardware: {} CPU cores | {} MB RAM | GPU: {:?} (iGPU={})",
-        hw.cpu_cores, hw.ram_total_mb, hw.gpu.name, hw.gpu.is_integrated
+        "Hardware: {} CPU cores | {} MB RAM | GPU: {:?} (iGPU={}) | batch_size={}",
+        hw.cpu_cores, hw.ram_total_mb, hw.gpu.name, hw.gpu.is_integrated, batch_size
     );
 
     let model_cfg = ModelConfig {
@@ -198,8 +237,23 @@ fn main() {
     let total_corpus_tokens = stage_a_tokens + stage_b_tokens + eval_tokens;
     let tok_throughput = total_corpus_tokens as f64 / tok_secs;
 
+    let min_pop = tok
+        .lexicon()
+        .subcategories()
+        .iter()
+        .map(|s| s.bitmask.count_ones())
+        .min()
+        .unwrap_or(0);
+    let max_pop = tok
+        .lexicon()
+        .subcategories()
+        .iter()
+        .map(|s| s.bitmask.count_ones())
+        .max()
+        .unwrap_or(0);
+
     println!(
-        "Tokenized {} total tokens ({} A + {} B + {} eval) in {:.2} s ({:.0} tok/s) | dynamic subcats: {} -> {}",
+        "Tokenized {} total tokens ({} A + {} B + {} eval) in {:.2} s ({:.0} tok/s) | dynamic subcats: {} -> {} | popcnt range: {}..={}",
         total_corpus_tokens,
         stage_a_tokens,
         stage_b_tokens,
@@ -207,16 +261,24 @@ fn main() {
         tok_secs,
         tok_throughput,
         init_subs,
-        tok.lexicon().subcategory_count()
+        tok.lexicon().subcategory_count(),
+        min_pop,
+        max_pop
     );
 
-    let mut model = AxonModel::new(
-        model_cfg.clone(),
-        tok.lexicon().category_count(),
-        tok.lexicon().subcategory_count(),
-        202601,
-    )
-    .expect("create AxonModel");
+    let mut model = if let Some(ref rdir) = resume_dir {
+        println!("Resuming checkpoint from {rdir}...");
+        let ckpt_path = Path::new(rdir).join("model.axon");
+        AxonModel::load_checkpoint(&ckpt_path).expect("resume checkpoint")
+    } else {
+        AxonModel::new(
+            model_cfg.clone(),
+            tok.lexicon().category_count(),
+            tok.lexicon().subcategory_count(),
+            202601,
+        )
+        .expect("create AxonModel")
+    };
 
     let param_count = model.total_param_count();
     let model_kb = (param_count * 4) as f64 / 1024.0;
@@ -239,8 +301,8 @@ fn main() {
         eval_before.bit_accuracy * 100.0
     );
 
-    fs::create_dir_all(OUT_DIR).expect("create out dir");
-    let metrics_file = File::create(Path::new(OUT_DIR).join("metrics.csv")).expect("metrics.csv");
+    fs::create_dir_all(&out_dir).expect("create out dir");
+    let metrics_file = File::create(Path::new(&out_dir).join("metrics.csv")).expect("metrics.csv");
     let mut csv = BufWriter::new(metrics_file);
     writeln!(
         csv,
@@ -248,8 +310,13 @@ fn main() {
     )
     .expect("csv header");
 
-    let train_cfg_a = TrainConfig {
-        learning_rate: 8e-3,
+    let base_lr = 1.2e-2_f32;
+    let min_lr = 2.0e-3_f32;
+    let warmup_steps = 20u64;
+    let decay_rate = 0.0025_f32;
+
+    let train_cfg = TrainConfig {
+        learning_rate: algebraic_lr(base_lr, min_lr, 0, warmup_steps, decay_rate),
         beta2: 0.98,
         weight_decay: 1e-4,
         rms_clip: 1.0,
@@ -258,7 +325,7 @@ fn main() {
     };
     let mut trainer = Trainer::with_backend(
         &model_cfg,
-        train_cfg_a,
+        train_cfg,
         ActiveBackend::Cpu(CpuBackend::new(hw.recommended_threads)),
     )
     .expect("create trainer");
@@ -269,20 +336,28 @@ fn main() {
     let mut first_loss = 0.0f32;
     let mut stage_a_last_loss = 0.0f32;
 
-    // Stage A: Pre-training on TinyStories (2 epochs = 1,200 steps)
+    // Stage A: Pre-training on TinyStories (2 epochs, O(1)-RAM gradient accumulation)
     let stage_a_epochs = 2usize;
     for epoch in 1..=stage_a_epochs {
         let mut epoch_loss_sum = 0.0f32;
-        for seq in &stage_a_seqs {
-            let rep = trainer.train_step(&mut model, seq).expect("train step A");
+        let mut epoch_batches = 0usize;
+        for chunk in stage_a_seqs.chunks(batch_size) {
+            let step_idx = trainer.optimizer().step_count();
+            let lr = algebraic_lr(base_lr, min_lr, step_idx, warmup_steps, decay_rate);
+            trainer.set_learning_rate(lr).expect("set lr A");
+
+            let refs: Vec<&[ResolvedToken]> = chunk.iter().map(Vec::as_slice).collect();
+            let batch_tokens: usize = refs.iter().map(|s| s.len()).sum();
+            let rep = trainer.train_batch(&mut model, &refs).expect("train batch A");
             if rep.step == 1 {
                 first_loss = rep.mean_loss;
             }
             stage_a_last_loss = rep.mean_loss;
             epoch_loss_sum += rep.mean_loss;
-            processed_tokens += seq.len() as u64;
+            epoch_batches += 1;
+            processed_tokens += batch_tokens as u64;
 
-            if rep.step % 25 == 0 || rep.step == 1 {
+            if rep.step % 10 == 0 || rep.step == 1 {
                 let rss = read_vm_rss_kb();
                 peak_rss_kb = peak_rss_kb.max(rss);
                 let elapsed = t_train.elapsed().as_secs_f64().max(1e-6);
@@ -292,7 +367,7 @@ fn main() {
                     "{},stage_a_tinystories,{},{},{:.6},{:.6},{:.6},{},{},{},{:.3},{:.1}",
                     rep.step,
                     epoch,
-                    seq.len(),
+                    batch_tokens,
                     rep.mean_loss,
                     rep.mean_bit_loss,
                     rep.mean_r_loss,
@@ -305,14 +380,15 @@ fn main() {
                 .expect("write csv");
             }
         }
-        let mean_ep = epoch_loss_sum / (stage_a_seqs.len().max(1) as f32);
+        let mean_ep = epoch_loss_sum / (epoch_batches.max(1) as f32);
         let rss = read_vm_rss_kb();
         peak_rss_kb = peak_rss_kb.max(rss);
         println!(
-            "[Stage A | TinyStories] Epoch {}/{} | mean_loss={:.4} | VmRSS={:.2} MB | elapsed={:.1}s",
+            "[Stage A | TinyStories] Epoch {}/{} | mean_loss={:.4} | lr={:.5} | VmRSS={:.2} MB | elapsed={:.1}s",
             epoch,
             stage_a_epochs,
             mean_ep,
+            trainer.learning_rate(),
             rss as f64 / 1024.0,
             t_train.elapsed().as_secs_f64()
         );
@@ -328,34 +404,26 @@ fn main() {
     );
 
     // Stage B: Fine-tuning on Dolly-15k chat + GSM8K math reasoning (3 epochs)
-    let train_cfg_b = TrainConfig {
-        learning_rate: 4e-3,
-        beta2: 0.98,
-        weight_decay: 1e-4,
-        rms_clip: 1.0,
-        epsilon: 1e-6,
-        max_threads: hw.recommended_threads,
-    };
-    let mut trainer_b = Trainer::with_backend(
-        &model_cfg,
-        train_cfg_b,
-        ActiveBackend::Cpu(CpuBackend::new(hw.recommended_threads)),
-    )
-    .expect("create trainer B");
-
-    let stage_a_steps = trainer.optimizer().step_count();
+    // Preserves the same FactoredOptimizer state seamlessly via live set_learning_rate!
     let stage_b_epochs = 3usize;
     let mut stage_b_final_epoch_loss = 0.0f32;
 
     for epoch in 1..=stage_b_epochs {
         let mut epoch_loss_sum = 0.0f32;
-        for seq in &stage_b_seqs {
-            let rep = trainer_b.train_step(&mut model, seq).expect("train step B");
-            let global_step = stage_a_steps + rep.step;
-            epoch_loss_sum += rep.mean_loss;
-            processed_tokens += seq.len() as u64;
+        let mut epoch_batches = 0usize;
+        for chunk in stage_b_seqs.chunks(batch_size) {
+            let step_idx = trainer.optimizer().step_count();
+            let lr = algebraic_lr(base_lr, min_lr, step_idx, warmup_steps, decay_rate);
+            trainer.set_learning_rate(lr).expect("set lr B");
 
-            if global_step % 25 == 0 {
+            let refs: Vec<&[ResolvedToken]> = chunk.iter().map(Vec::as_slice).collect();
+            let batch_tokens: usize = refs.iter().map(|s| s.len()).sum();
+            let rep = trainer.train_batch(&mut model, &refs).expect("train batch B");
+            epoch_loss_sum += rep.mean_loss;
+            epoch_batches += 1;
+            processed_tokens += batch_tokens as u64;
+
+            if rep.step % 10 == 0 {
                 let rss = read_vm_rss_kb();
                 peak_rss_kb = peak_rss_kb.max(rss);
                 let elapsed = t_train.elapsed().as_secs_f64().max(1e-6);
@@ -363,9 +431,9 @@ fn main() {
                 writeln!(
                     csv,
                     "{},stage_b_chat_gsm8k,{},{},{:.6},{:.6},{:.6},{},{},{},{:.3},{:.1}",
-                    global_step,
+                    rep.step,
                     epoch,
-                    seq.len(),
+                    batch_tokens,
                     rep.mean_loss,
                     rep.mean_bit_loss,
                     rep.mean_r_loss,
@@ -378,14 +446,15 @@ fn main() {
                 .expect("write csv");
             }
         }
-        stage_b_final_epoch_loss = epoch_loss_sum / (stage_b_seqs.len().max(1) as f32);
+        stage_b_final_epoch_loss = epoch_loss_sum / (epoch_batches.max(1) as f32);
         let rss = read_vm_rss_kb();
         peak_rss_kb = peak_rss_kb.max(rss);
         println!(
-            "[Stage B | Dolly+GSM8K] Epoch {}/{} | mean_loss={:.4} | VmRSS={:.2} MB | elapsed={:.1}s",
+            "[Stage B | Dolly+GSM8K] Epoch {}/{} | mean_loss={:.4} | lr={:.5} | VmRSS={:.2} MB | elapsed={:.1}s",
             epoch,
             stage_b_epochs,
             stage_b_final_epoch_loss,
+            trainer.learning_rate(),
             rss as f64 / 1024.0,
             t_train.elapsed().as_secs_f64()
         );
@@ -394,7 +463,7 @@ fn main() {
     csv.flush().expect("flush csv");
 
     let train_secs = t_train.elapsed().as_secs_f64().max(1e-6);
-    let total_steps = stage_a_steps + trainer_b.optimizer().step_count();
+    let total_steps = trainer.optimizer().step_count();
     let train_tps = processed_tokens as f64 / train_secs;
 
     let eval_after_b = evaluate_heldout(&mut model, &eval_seqs);
@@ -408,18 +477,25 @@ fn main() {
 
     // Save complete Hugging Face model bundle and verify reload parity
     model
-        .save_bundle(tok.lexicon(), OUT_DIR)
+        .save_bundle(tok.lexicon(), &out_dir)
         .expect("save_bundle");
-    let checkpoint_bytes = fs::metadata(Path::new(OUT_DIR).join("model.axon"))
+    let checkpoint_bytes = fs::metadata(Path::new(&out_dir).join("model.axon"))
         .expect("model.axon metadata")
         .len();
 
-    let (mut reloaded, _) = AxonModel::load_bundle(OUT_DIR).expect("load_bundle");
+    let (mut reloaded, _) = AxonModel::load_bundle(&out_dir).expect("load_bundle");
     let reloaded_lex =
-        axonr::tokenizer::Lexicon::load_dir_exact(Path::new(OUT_DIR).join("lexicon"))
+        axonr::tokenizer::Lexicon::load_dir_exact(Path::new(&out_dir).join("lexicon"))
             .expect("load exact lexicon");
     let mut reloaded_tok =
         HybridTokenizer::new(reloaded_lex, &model_cfg, 0.75).expect("reloaded tok");
+
+    let decode_opts = DecodeOptions {
+        lambda: model_cfg.lambda,
+        candidate_subcategories: 8,
+        repetition_penalty: 0.12,
+        repetition_window: 8,
+    };
 
     let prompts = [
         "one day , a little girl named lily",
@@ -428,7 +504,7 @@ fn main() {
     ];
     let mut sample_outputs = Vec::new();
     for p in prompts {
-        let out = generate_continuation(&mut reloaded, &mut reloaded_tok, p, 12);
+        let out = generate_continuation(&mut reloaded, &mut reloaded_tok, p, 12, &decode_opts);
         println!("Prompt: \"{p}\" -> \"{out}\"");
         sample_outputs.push((p.to_string(), out));
     }
@@ -525,7 +601,7 @@ fn main() {
         samples_json.join(",\n"),
     );
 
-    fs::write(Path::new(OUT_DIR).join("training_report.json"), &report_json)
+    fs::write(Path::new(&out_dir).join("training_report.json"), &report_json)
         .expect("write training_report.json");
 
     println!("\n=== Training Complete ===");

@@ -421,10 +421,11 @@ impl Trainer {
 
             let mut d_ys = vec![vec![0.0f32; dim]; seq_len];
             for t in 0..pred_count {
-                let target = &tokens[t + 1].coord;
-                let (loss_out, mut dy_t) = model.head.loss_and_backward_with_backend(
+                let target_tok = &tokens[t + 1];
+                let (loss_out, mut dy_t) = model.head.loss_and_backward_with_space_and_backend(
                     &final_ys[t],
-                    target,
+                    &target_tok.coord,
+                    target_tok.leading_space,
                     &mut acc_head,
                     &self.backend,
                 )?;
@@ -490,4 +491,8 @@ fn scale_head_grads(grads: &mut HeadGrads, scale: f32) {
         *v *= scale;
     }
     grads.d_d_r *= scale;
+    for v in &mut grads.d_w_space {
+        *v *= scale;
+    }
+    grads.d_d_space *= scale;
 }
