@@ -1,0 +1,233 @@
+use axonr::layer::LayerStack;
+use axonr::tokenizer::{
+    DEFAULT_SIMILARITY_THRESHOLD, HybridTokenizer, Lexicon, ResolvedToken, SenseCandidate,
+    SenseCoord,
+};
+use axonr::train::{AxonModel, FactoredMatrixState, Trainer, backward_stack};
+use axonr::{AxonError, ErrorCode, ModelConfig, TrainConfig};
+
+fn build_training_lexicon() -> Lexicon {
+    let mut lex = Lexicon::with_default_symbols().expect("symbols");
+
+    let cat_actor = lex.get_or_create_category("actor").expect("actor");
+    let cat_action = lex.get_or_create_category("action").expect("action");
+    let cat_nature = lex.get_or_create_category("nature").expect("nature");
+    let cat_unused = lex.get_or_create_category("unused").expect("unused");
+
+    let m_actor = 0x0001_0000_0000_000F_u64;
+    let m_action = 0x0002_0000_0000_00F0_u64;
+    let m_liquid = 0x0004_0000_0000_0F00_u64;
+    let m_unused = 0x8000_0000_0000_0000_u64;
+
+    let s_actor = lex
+        .get_or_create_subcategory(cat_actor, "person", m_actor)
+        .expect("s_actor");
+    let s_action = lex
+        .get_or_create_subcategory(cat_action, "consume", m_action)
+        .expect("s_action");
+    let s_liquid = lex
+        .get_or_create_subcategory(cat_nature, "liquid", m_liquid)
+        .expect("s_liquid");
+    let s_unused = lex
+        .get_or_create_subcategory(cat_unused, "dormant", m_unused)
+        .expect("s_unused");
+
+    let entries = [
+        (cat_actor, s_actor, 0.25, m_actor, "cat", "gato"),
+        (cat_action, s_action, 0.40, m_action, "drinks", "bebe"),
+        (cat_nature, s_liquid, 0.65, m_liquid, "water", "água"),
+        (cat_unused, s_unused, 0.50, m_unused, "stone", "pedra"),
+    ];
+
+    for (c, s, r, mask, en_w, pt_w) in entries {
+        let coord = SenseCoord::new(c, s, r, mask).expect("coord");
+        lex.insert_entry("en", en_w, SenseCandidate::new(coord, 1.0).expect("s"), Some(en_w))
+            .expect("en");
+        lex.insert_entry("pt", pt_w, SenseCandidate::new(coord, 1.0).expect("s"), Some(en_w))
+            .expect("pt");
+    }
+
+    lex
+}
+
+#[test]
+fn end_to_end_cpu_training_converges_and_decodes_multilingually() {
+    let model_cfg = ModelConfig {
+        num_layers: 3,
+        rank: 8,
+        k_max: 8,
+        ..ModelConfig::default()
+    };
+    let train_cfg = TrainConfig {
+        learning_rate: 2e-2,
+        beta2: 0.95,
+        weight_decay: 1e-4,
+        rms_clip: 1.0,
+        epsilon: 1e-6,
+        max_threads: 1,
+    };
+
+    let lex = build_training_lexicon();
+    let mut tok = HybridTokenizer::new(lex, &model_cfg, DEFAULT_SIMILARITY_THRESHOLD).expect("tok");
+    let tokens = tok.tokenize("en", "cat drinks water").expect("tokenize");
+
+    let mut model = AxonModel::new(
+        model_cfg.clone(),
+        tok.lexicon().category_count(),
+        tok.lexicon().subcategory_count(),
+        1234,
+    )
+    .expect("model");
+    let mut trainer = Trainer::new(&model_cfg, train_cfg).expect("trainer");
+
+    let first = trainer.train_step(&mut model, &tokens).expect("step 1");
+    let mut last = first;
+    for _ in 0..79 {
+        last = trainer.train_step(&mut model, &tokens).expect("step");
+    }
+
+    assert_eq!(last.step, 80);
+    assert!(
+        last.mean_loss < first.mean_loss * 0.2,
+        "expected strong convergence: first={} last={}",
+        first.mean_loss,
+        last.mean_loss
+    );
+
+    // Active-Only invariant: untouched "unused" category and subcategory must remain at init (1.0 / 0.0)
+    let unused_cat = tok
+        .lexicon()
+        .categories()
+        .iter()
+        .find(|c| c.name == "unused")
+        .expect("unused cat")
+        .id;
+    let unused_sub = tok
+        .lexicon()
+        .subcategories()
+        .iter()
+        .find(|s| s.name == "dormant")
+        .expect("unused sub")
+        .id;
+
+    let g_unused = model
+        .encoder()
+        .modulation()
+        .gamma_row(unused_cat)
+        .expect("g");
+    let b_unused = model
+        .encoder()
+        .modulation()
+        .beta_row(unused_sub)
+        .expect("b");
+    assert!(g_unused.iter().all(|&v| v == 1.0));
+    assert!(b_unused.iter().all(|&v| v == 0.0));
+
+    // Predict next word after "cat drinks" directly in English AND translated into Portuguese
+    let prompt = &tokens[..2];
+    let pred_en = model
+        .decode_next(prompt, tok.lexicon(), "en")
+        .expect("decode en");
+    let pred_pt = model
+        .decode_next(prompt, tok.lexicon(), "pt")
+        .expect("decode pt");
+
+    assert_eq!(pred_en.term, "water");
+    assert_eq!(pred_pt.term, "água");
+}
+
+#[test]
+fn full_sequence_reverse_scan_propagates_gradients_beyond_sixteen_tokens() {
+    let cfg = ModelConfig {
+        num_layers: 2,
+        rank: 4,
+        k_max: 4,
+        ..ModelConfig::default()
+    };
+    let dim = cfg.model_dim();
+    let seq_len = 24;
+
+    let tokens: Vec<ResolvedToken> = (0..seq_len)
+        .map(|t| ResolvedToken {
+            coord: SenseCoord::new(1, 1, ((t % 10) as f32) * 0.09, 0x00FF_00FF_0000_0001)
+                .expect("coord"),
+            confidence: 1.0,
+        })
+        .collect();
+
+    let xs: Vec<Vec<f32>> = (0..seq_len)
+        .map(|t| (0..dim).map(|j| (((t + j) as f32) * 0.13).sin() * 0.5).collect())
+        .collect();
+
+    let stack = LayerStack::new(&cfg, 77).expect("stack");
+    let (final_ys, traces) = stack.forward_sequence(&xs, &tokens).expect("fwd");
+
+    // Inject non-zero loss gradient ONLY at the final token t = 23
+    let mut d_ys = vec![vec![0.0f32; dim]; seq_len];
+    d_ys[seq_len - 1] = vec![1.0; dim];
+
+    let (d_xs, _) = backward_stack(&stack, &final_ys, &d_ys, &traces, cfg.k_max).expect("bwd");
+
+    // Gradient must flow all the way back to t = 0 without truncation
+    let norm_t0: f32 = d_xs[0].iter().map(|v| v.abs()).sum();
+    assert!(
+        norm_t0 > 1e-5,
+        "expected non-truncated gradient reaching t=0, got sum={norm_t0}"
+    );
+}
+
+#[test]
+fn factored_matrix_state_uses_row_plus_col_memory_and_reduces_error() {
+    let mut state = FactoredMatrixState::new(16, 40).expect("state");
+    assert_eq!(state.state_len(), 16 + 40);
+
+    let cfg = TrainConfig {
+        learning_rate: 5e-2,
+        weight_decay: 0.0,
+        ..TrainConfig::default()
+    };
+    let mut w = vec![1.0f32; 16 * 40];
+    for _ in 0..30 {
+        let grad = w.clone(); // minimize 0.5 * ||w||^2
+        state.step(&mut w, &grad, &cfg).expect("step");
+    }
+
+    let max_abs = w.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+    assert!(max_abs < 0.25, "expected weights shrunk near zero, got {max_abs}");
+}
+
+#[test]
+fn short_sequence_and_non_finite_gradient_return_sanitized_errors() {
+    let model_cfg = ModelConfig {
+        num_layers: 1,
+        rank: 4,
+        k_max: 4,
+        ..ModelConfig::default()
+    };
+    let mut model = AxonModel::new(model_cfg.clone(), 2, 2, 1).expect("model");
+    let mut trainer = Trainer::new(&model_cfg, TrainConfig::default()).expect("trainer");
+
+    let one_token = [ResolvedToken {
+        coord: SenseCoord::new(0, 0, 0.5, 1).expect("c"),
+        confidence: 1.0,
+    }];
+    let err = trainer
+        .train_step(&mut model, &one_token)
+        .expect_err("len < 2 must fail");
+    assert_eq!(err, AxonError::new(ErrorCode::EmptySequence));
+    assert_eq!(
+        err.sanitized_message(),
+        "[ERR-0600001] Training sequence must contain at least two tokens"
+    );
+
+    let mut mat_state = FactoredMatrixState::new(2, 2).expect("ms");
+    let mut w = [0.0f32; 4];
+    let nan_err = mat_state
+        .step(&mut w, &[f32::NAN, 0.0, 0.0, 0.0], &TrainConfig::default())
+        .expect_err("nan grad");
+    assert_eq!(nan_err, AxonError::new(ErrorCode::NonFiniteGradient));
+    assert_eq!(
+        nan_err.sanitized_message(),
+        "[ERR-0600002] Non-finite gradient detected during training"
+    );
+}
