@@ -282,20 +282,29 @@ fn parse_hex_mask(raw: &str) -> Result<u64> {
     u64::from_str_radix(hex, 16).map_err(|_| AxonError::new(ErrorCode::LexiconParseFailed))
 }
 
-/// Derives a deterministic 8-bit sparse signature combining category and subcategory
+/// Derives a balanced 64-bit signature (16 category bits + 16 subcategory bits = 32 ones)
 /// when a `<lang>.tsv` file omits an explicit `subcategories.tsv` definition.
 fn deterministic_subcategory_mask(cat: &str, sub: &str) -> u64 {
-    let mut h_cat = fnv1a64(cat);
-    let mut h_sub = fnv1a64(sub);
-    let mut mask = 0u64;
-    // 4 category-shared bits + 4 subcategory-specific bits
-    for _ in 0..4 {
-        mask |= 1u64 << (h_cat & 63);
-        h_cat = h_cat.rotate_left(7).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let lo = balanced_half_mask(fnv1a64(cat));
+    let hi = balanced_half_mask(fnv1a64(&format!("{cat}.{sub}")));
+    u64::from(lo) | (u64::from(hi) << 32)
+}
+
+fn balanced_half_mask(seed: u64) -> u32 {
+    let mut state = seed;
+    let mut indices: [u8; 32] = core::array::from_fn(|i| i as u8);
+    for i in (1..32).rev() {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let j = (z as usize) % (i + 1);
+        indices.swap(i, j);
     }
-    for _ in 0..4 {
-        mask |= 1u64 << (h_sub & 63);
-        h_sub = h_sub.rotate_left(11).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let mut mask = 0u32;
+    for &bit in &indices[..16] {
+        mask |= 1u32 << bit;
     }
     mask
 }

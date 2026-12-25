@@ -364,13 +364,23 @@ fn deterministic_unit_coord(text: &str) -> f32 {
     ((h % 10_000) as f32) / 10_000.0
 }
 
-/// Produces a balanced sparse 64-bit signature (8 bits set) from FNV-1a hash.
+/// Produces a balanced 64-bit signature (32 ones, 32 zeros) from FNV-1a hash
+/// so dynamic subcategories never suffer sparse-bit bias during Jaccard decoding.
 fn fnv1a_sparse_mask(text: &str) -> u64 {
-    let mut h = fnv1a64(text);
+    let mut state = fnv1a64(text);
+    let mut indices: [u8; 64] = core::array::from_fn(|i| i as u8);
+    for i in (1..64).rev() {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let j = (z as usize) % (i + 1);
+        indices.swap(i, j);
+    }
     let mut mask = 0u64;
-    for _ in 0..8 {
-        mask |= 1u64 << (h & 63);
-        h = h.rotate_left(7).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for &bit in &indices[..32] {
+        mask |= 1u64 << bit;
     }
     mask
 }
