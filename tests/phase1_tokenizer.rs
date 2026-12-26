@@ -645,3 +645,77 @@ fn unseen_terms_create_emergent_categories_via_live_jaccard_proximity() {
     assert_eq!(base.coord.category, related.coord.category);
     assert!(proximity(&base.coord, &related.coord, 0.75) > 0.4);
 }
+
+#[test]
+fn emergent_categories_and_subcategories_group_related_words_and_separate_outliers() {
+    let mut tok = HybridTokenizer::with_defaults(&ModelConfig::default()).expect("default tok");
+    let cats_before = tok.lexicon().category_count();
+
+    // 5 related word families + 5 disconnected outlier words
+    let groups = [
+        ("apple", "apples"),
+        ("water", "waters"),
+        ("compute", "computer"),
+        ("astrophotography", "astrophotographer"),
+        ("microscope", "microscopes"),
+    ];
+    let outliers = ["quantum", "xylophone", "umbrella", "flamingo", "volcano"];
+
+    for (root, variant) in groups {
+        let a = tok.tokenize("en", root).expect("root")[0];
+        let b = tok.tokenize("en", variant).expect("variant")[0];
+        assert_eq!(
+            a.coord.category, b.coord.category,
+            "expected '{root}' and '{variant}' in same category"
+        );
+        assert_eq!(
+            a.coord.subcategory, b.coord.subcategory,
+            "expected '{root}' and '{variant}' in same subcategory"
+        );
+        assert!(
+            (a.coord.coord - b.coord.coord).abs() > 1e-4,
+            "expected distinct r for '{root}' vs '{variant}'"
+        );
+        assert!(
+            proximity(&a.coord, &b.coord, 0.75) >= 0.75,
+            "expected high proximity >= 0.75 between '{root}' and '{variant}', got {}",
+            proximity(&a.coord, &b.coord, 0.75)
+        );
+        let table = tok
+            .lexicon()
+            .decode_table("en", b.coord.subcategory)
+            .expect("decode table");
+        assert!(
+            table.iter().any(|(_, term)| term == variant),
+            "expected '{variant}' to be registered in output decode_table"
+        );
+    }
+
+    // Typos must resolve to the nearest root without polluting the output decode_table
+    let typo = tok.tokenize("en", "watre").expect("typo")[0];
+    let water_table = tok
+        .lexicon()
+        .decode_table("en", typo.coord.subcategory)
+        .expect("water table");
+    assert!(
+        !water_table.iter().any(|(_, term)| term == "watre"),
+        "typo 'watre' must not pollute output decode_table"
+    );
+
+    let mut outlier_cats = std::collections::HashSet::new();
+    for word in outliers {
+        let t = tok.tokenize("en", word).expect("outlier")[0];
+        outlier_cats.insert(t.coord.category);
+    }
+
+    let total_new_cats = tok.lexicon().category_count() - cats_before;
+    assert!(
+        total_new_cats >= 5,
+        "expected at least 5 emergent categories across families + outliers, got {total_new_cats}"
+    );
+    assert!(
+        outlier_cats.len() >= 3,
+        "expected disconnected outliers to spread across >= 3 distinct categories, got {:?}",
+        outlier_cats
+    );
+}

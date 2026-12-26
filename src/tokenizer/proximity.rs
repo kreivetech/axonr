@@ -87,7 +87,10 @@ pub fn resolve_term_candidates(
         return Ok(exact.to_vec());
     }
 
-    if let Some(near) = find_nearest_entry(lexicon, lang, &key, similarity_threshold) {
+    if let Some((cand_term, near)) = find_nearest_entry(lexicon, lang, &key, similarity_threshold) {
+        if is_alphabetic_extension(&key, &cand_term) {
+            register_extension_entries(lexicon, lang, &key, &near)?;
+        }
         return Ok(near);
     }
 
@@ -100,8 +103,10 @@ pub fn resolve_term_candidates(
     }
 
     // Section 1.3 item 1: close-root variation (1..=3 chars longer than a known root)
-    // stays in the root's subcategory with shifted r, without hardcoded language rules.
+    // stays in the root's subcategory with shifted r, and registers in decode_table so
+    // inflected forms (e.g. "apples", "breaking") can also be generated on output.
     if let Some(inflected) = find_morphological_variation(lexicon, lang, &key) {
+        register_extension_entries(lexicon, lang, &key, &inflected)?;
         return Ok(inflected);
     }
 
@@ -144,20 +149,45 @@ fn lookup_with_en_fallback<'a>(
         })
 }
 
+#[inline]
+fn is_alphabetic_extension(key: &str, root: &str) -> bool {
+    key.len() > root.len()
+        && key.starts_with(root)
+        && root.chars().count() >= 3
+        && key.chars().all(|c| c.is_alphabetic())
+}
+
+fn register_extension_entries(
+    lexicon: &mut Lexicon,
+    lang: &str,
+    key: &str,
+    candidates: &[SenseCandidate],
+) -> Result<()> {
+    let en_anchor = if lang.eq_ignore_ascii_case("en") {
+        Some(key)
+    } else {
+        None
+    };
+    for cand in candidates {
+        lexicon.insert_entry(lang, key, *cand, en_anchor)?;
+    }
+    Ok(())
+}
+
 fn find_nearest_entry(
     lexicon: &Lexicon,
     lang: &str,
     key: &str,
     threshold: f32,
-) -> Option<Vec<SenseCandidate>> {
-    let mut best: Option<(f32, Vec<SenseCandidate>)> = None;
+) -> Option<(String, Vec<SenseCandidate>)> {
+    let mut best: Option<(f32, String, Vec<SenseCandidate>)> = None;
     search_lang_nearest(lexicon, lang, key, threshold, &mut best);
 
     if best.is_none() && !lang.eq_ignore_ascii_case("en") {
         search_lang_nearest(lexicon, "en", key, threshold, &mut best);
     }
 
-    best.map(|(_, candidates)| candidates)
+    best.map(|(_, term, candidates)| (term, candidates))
 }
 
 fn search_lang_nearest(
@@ -165,7 +195,7 @@ fn search_lang_nearest(
     lang: &str,
     key: &str,
     threshold: f32,
-    best: &mut Option<(f32, Vec<SenseCandidate>)>,
+    best: &mut Option<(f32, String, Vec<SenseCandidate>)>,
 ) {
     let Some(entries) = lexicon.entries_for_lang(lang) else {
         return;
@@ -265,7 +295,7 @@ fn evaluate_candidate(
     key: &str,
     cand_term: &str,
     threshold: f32,
-    best: &mut Option<(f32, Vec<SenseCandidate>)>,
+    best: &mut Option<(f32, String, Vec<SenseCandidate>)>,
 ) {
     let sim = orthographic_similarity(key, cand_term);
     if sim < threshold {
@@ -273,13 +303,13 @@ fn evaluate_candidate(
     }
 
     let replace = match best {
-        Some((best_sim, _)) => sim > *best_sim,
+        Some((best_sim, _, _)) => sim > *best_sim,
         None => true,
     };
 
     if replace && let Some(senses) = entries.get(cand_term) {
         let shifted = apply_variation_shift(senses, key, cand_term);
-        *best = Some((sim, shifted));
+        *best = Some((sim, cand_term.to_string(), shifted));
     }
 }
 
@@ -370,7 +400,7 @@ fn primary_sense(senses: &[SenseCandidate]) -> Option<SenseCoord> {
         .map(|s| s.coord)
 }
 
-const SUBCATEGORY_JOIN_JACCARD: f32 = 0.65;
+const SUBCATEGORY_JOIN_JACCARD: f32 = 0.60;
 const CATEGORY_JOIN_JACCARD: f32 = 0.50;
 
 /// Resolves an unseen term purely via live binary Jaccard proximity (Section 1.6) against

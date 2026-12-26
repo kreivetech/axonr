@@ -432,10 +432,33 @@ fn main() {
         repetition_penalty: 0.14,
         repetition_window: 8,
     };
-    let prompts = [
-        "One day, a little girl named Lily",
-        "User: How many apples are there? Assistant:",
-        "User: What is water? Assistant:",
+    let prompts_a = [
+        (
+            "Once upon a time, in a pretty forest, there lived",
+            " a big bear and a small rabbit. They were good friends",
+        ),
+        (
+            "Once upon a time there was a yellow table. It belonged to",
+            " a little boy who was three years old.",
+        ),
+        (
+            "Once upon a time there were two friends, a fox and",
+            " a bear. They played together a lot and had great fun",
+        ),
+    ];
+    let prompts_b = [
+        (
+            "User: Which is a species of fish? Tope or Rope Assistant:",
+            " Tope",
+        ),
+        (
+            "User: Why can camels survive for long without water? Assistant:",
+            " Camels use the fat in their humps to keep them filled",
+        ),
+        (
+            "User: The girl scouts earned $30 total from selling delicious cookies. They want to go to the pool. It will cost them $2.50 per person to go and 10 people are going. What is the amount left? Assistant:",
+            " The girls paid $2.50/person * 10 people = $25.",
+        ),
     ];
 
     let warmup_steps = 50u64;
@@ -531,9 +554,16 @@ fn main() {
             ev_c.term_top1_acc * 100.0,
             ev_c.space_acc * 100.0
         );
-        for p in prompts {
+        let active_prompts = if stage == "stage_b" {
+            &prompts_b
+        } else {
+            &prompts_a
+        };
+        for (p, expected) in active_prompts {
             let generated = generate_continuation(model, tok, p, 16, &decode_opts);
-            println!("  Sample \"{p}\" -> \"{generated}\"");
+            println!("  Sample \"{p}\"");
+            println!("    Expected: \"{expected}\"");
+            println!("    Got:      \"{generated}\"");
         }
         println!();
 
