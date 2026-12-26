@@ -406,7 +406,10 @@ fn segment_chunk_unicode<'a>(
         if word_bound.is_empty() {
             continue;
         }
-        if !word_bound.contains('_') {
+        let is_decimal = word_bound.chars().all(|c| c.is_ascii_digit() || c == '.');
+        let needs_split =
+            word_bound.contains('_') || (!is_decimal && word_bound.contains('.'));
+        if !needs_split {
             out.push(SegmentedPiece {
                 text: word_bound,
                 leading_space,
@@ -416,7 +419,7 @@ fn segment_chunk_unicode<'a>(
         }
         let mut start = 0usize;
         for (idx, ch) in word_bound.char_indices() {
-            if ch == '_' {
+            if ch == '_' || (!is_decimal && ch == '.') {
                 if start < idx {
                     out.push(SegmentedPiece {
                         text: &word_bound[start..idx],

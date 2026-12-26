@@ -524,8 +524,15 @@ fn glued_prose_punctuation_splits_into_words_while_joiners_stay_intact() {
 
     // Glued prose punctuation must split cleanly into words and punctuation
     assert_eq!(
-        pieces_text("there,he"),
-        vec![("there", false), (",", false), ("he", false)]
+        pieces_text("there,he clever.can"),
+        vec![
+            ("there", false),
+            (",", false),
+            ("he", false),
+            ("clever", true),
+            (".", false),
+            ("can", false),
+        ]
     );
     assert_eq!(
         pieces_text("says...butterfly"),
