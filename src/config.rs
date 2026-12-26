@@ -29,7 +29,7 @@ impl Default for ModelConfig {
         Self {
             chebyshev_order: 16,
             rank: 16,
-            k_max: 16,
+            k_max: 32,
             num_layers: 12,
             lambda: 0.75,
             huber_delta: 0.1,

@@ -719,3 +719,25 @@ fn emergent_categories_and_subcategories_group_related_words_and_separate_outlie
         outlier_cats
     );
 }
+
+#[test]
+fn emergent_macro_categories_stay_bounded_within_k_max_budget() {
+    let mut tok = HybridTokenizer::with_defaults(&ModelConfig::default()).expect("default tok");
+    let diverse_words: Vec<String> = (0..80)
+        .map(|i| {
+            let a = (b'a' + (i % 26) as u8) as char;
+            let b = (b'a' + ((i * 7 + 3) % 26) as u8) as char;
+            let c = (b'a' + ((i * 13 + 5) % 26) as u8) as char;
+            format!("{a}{b}{c}word{i:02}")
+        })
+        .collect();
+    let sentence = diverse_words.join(" ");
+    let seq = tok.tokenize("en", &sentence).expect("tokenize diverse");
+    assert_eq!(seq.len(), 80);
+    assert!(
+        tok.lexicon().category_count() <= 32,
+        "macro categories {} exceeded K_max=32 budget",
+        tok.lexicon().category_count()
+    );
+    assert!(tok.lexicon().subcategory_count() > tok.lexicon().category_count());
+}

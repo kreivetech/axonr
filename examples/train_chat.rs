@@ -286,7 +286,7 @@ fn main() {
 
     let cheb_order = env_usize("AXONR_CHEB", 16); // d = 64 + 16 = 80 (L1/L2 cache-resident, ~1,150 tok/s on Atom CPU)
     let rank = env_usize("AXONR_RANK", 16);
-    let k_max = env_usize("AXONR_KMAX", 16);
+    let k_max = env_usize("AXONR_KMAX", 32);
     let num_layers = env_usize("AXONR_LAYERS", 12);
     let batch_size = env_usize("AXONR_BATCH_SIZE", 8);
     let epochs_a = env_usize("AXONR_EPOCHS_A", 3);

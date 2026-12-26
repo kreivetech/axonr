@@ -163,8 +163,8 @@ impl ReversibleLayer {
             w_x: vec![0.25; half_dim],
             w_ctx: vec![0.25; half_dim],
             w_g: vec![0.25; half_dim],
-            rho_c: vec![0.85; half_dim],
-            rho_g: vec![0.80; half_dim],
+            rho_c: multi_scale_retention(half_dim, 0.70, 0.9999),
+            rho_g: multi_scale_retention(half_dim, 0.65, 0.9995),
         })
     }
 
@@ -480,4 +480,23 @@ impl SplitMix64 {
         let unit = (bits as f32) / ((1u32 << 24) as f32);
         unit * 2.0 - 1.0
     }
+}
+
+/// Initializes a multi-scale retention spectrum spanning fast local syntax (`rho_min`)
+/// through long-horizon document retention (`rho_max`, e.g. `0.9999` for 32k-1M context)
+/// spaced geometrically in `log(1 - rho)`.
+fn multi_scale_retention(half_dim: usize, rho_min: f32, rho_max: f32) -> Vec<f32> {
+    if half_dim <= 1 {
+        return vec![0.5 * (rho_min + rho_max); half_dim];
+    }
+    let log_min = (1.0 - rho_min).ln();
+    let log_max = (1.0 - rho_max).ln();
+    let denom = (half_dim - 1) as f32;
+    (0..half_dim)
+        .map(|i| {
+            let t = i as f32 / denom;
+            let one_minus_rho = (log_min + t * (log_max - log_min)).exp();
+            (1.0 - one_minus_rho).clamp(0.05, 0.99995)
+        })
+        .collect()
 }

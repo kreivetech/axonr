@@ -6,7 +6,7 @@
 //! - When full, the lowest-energy slot is absorbed into `g_t` and overwritten in place.
 
 use crate::error::{AxonError, ErrorCode, Result};
-use crate::tensor::{dequantize_i8, quantize_i8, quantize_slice_i8};
+use crate::tensor::{I8_INV_SCALE, dequantize_i8, quantize_i8, quantize_slice_i8};
 use crate::tokenizer::SenseCoord;
 
 /// A single static category slot inside a layer's `i8` context buffer.
@@ -20,6 +20,8 @@ pub struct CategorySlot {
     pub energy: f32,
     /// Quantized category memory vector `M_t[k]` of length `d_h` in `i8`.
     pub state: Vec<i8>,
+    /// Sub-LSB residual error feedback for slow long-context retention (`32k-1M` tokens).
+    err: Vec<f32>,
 }
 
 impl CategorySlot {
@@ -29,6 +31,7 @@ impl CategorySlot {
             bitmask: 0,
             energy: 0.0,
             state: vec![0i8; half_dim],
+            err: vec![0.0f32; half_dim],
         }
     }
 
@@ -79,6 +82,7 @@ pub struct LayerState {
     half_dim: usize,
     energy_decay: f32,
     global: Vec<i8>,
+    global_err: Vec<f32>,
     slots: Vec<CategorySlot>,
 }
 
@@ -94,6 +98,7 @@ impl LayerState {
             half_dim,
             energy_decay,
             global: vec![0i8; half_dim],
+            global_err: vec![0.0f32; half_dim],
             slots,
         })
     }
@@ -101,11 +106,13 @@ impl LayerState {
     /// Resets global memory and all slots to empty without reallocating memory.
     pub fn reset(&mut self) {
         self.global.fill(0);
+        self.global_err.fill(0.0);
         for slot in &mut self.slots {
             slot.category = 0;
             slot.bitmask = 0;
             slot.energy = 0.0;
             slot.state.fill(0);
+            slot.err.fill(0.0);
         }
     }
 
@@ -162,8 +169,10 @@ impl LayerState {
         for j in 0..self.half_dim {
             let g_prev = dequantize_i8(self.global[j]);
             let rg = rho_g[j];
-            let next = rg * g_prev + (1.0 - rg) * z_t[j];
-            self.global[j] = quantize_i8(next)?;
+            let next = rg * g_prev + (1.0 - rg) * z_t[j] + self.global_err[j];
+            let q = quantize_i8(next.clamp(-1.0, 1.0))?;
+            self.global_err[j] = (next - dequantize_i8(q)).clamp(-I8_INV_SCALE, I8_INV_SCALE);
+            self.global[j] = q;
         }
 
         if let Some(idx) = self.find_category_slot(sense.category) {
@@ -234,8 +243,10 @@ impl LayerState {
         for j in 0..self.half_dim {
             let m_prev = dequantize_i8(slot.state[j]);
             let rc = rho_c[j];
-            let next = rc * m_prev + (1.0 - rc) * z_t[j];
-            slot.state[j] = quantize_i8(next)?;
+            let next = rc * m_prev + (1.0 - rc) * z_t[j] + slot.err[j];
+            let q = quantize_i8(next.clamp(-1.0, 1.0))?;
+            slot.err[j] = (next - dequantize_i8(q)).clamp(-I8_INV_SCALE, I8_INV_SCALE);
+            slot.state[j] = q;
         }
         slot.bitmask = bitmask;
         slot.energy = 1.0;
@@ -247,6 +258,7 @@ impl LayerState {
         slot.category = sense.category;
         slot.bitmask = sense.bitmask;
         slot.energy = 1.0;
+        slot.err.fill(0.0);
         quantize_slice_i8(z_t, &mut slot.state)
     }
 }

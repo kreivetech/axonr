@@ -232,3 +232,31 @@ fn reversible_block_f_and_g_gradients_match_finite_differences() {
         assert!((grads.d_v2[idx] - num_v2).abs() < 1e-3);
     }
 }
+
+#[test]
+fn error_feedback_prevents_i8_freeze_on_ultra_long_retention() {
+    let half_dim = 4;
+    let mut state = LayerState::new(half_dim, 4, 0.95).expect("state");
+    let sense = SenseCoord::new(1, 0, 0.5, 0xFFFF_0000_FFFF_0000_u64).expect("sense");
+    // Slow retention rho=0.9995 (effective horizon ~2000+ tokens): without residual error
+    // feedback, (1 - 0.9995) * 0.5 = 0.00025 < 0.5/127 would freeze at 0 forever.
+    let rho_c = vec![0.9995; half_dim];
+    let rho_g = vec![0.9995; half_dim];
+    let z = vec![0.5; half_dim];
+
+    state.update(&sense, &vec![0.0; half_dim], &rho_c, &rho_g).expect("init slot");
+    for _ in 0..2000 {
+        state.update(&sense, &z, &rho_c, &rho_g).expect("step");
+    }
+
+    let slot_val = (state.slots()[0].state[0] as f32) / 127.0;
+    let global_val = (state.global()[0] as f32) / 127.0;
+    assert!(
+        slot_val > 0.25,
+        "expected ultra-slow i8 slot to accumulate > 0.25 over 2000 steps, got {slot_val}"
+    );
+    assert!(
+        global_val > 0.25,
+        "expected ultra-slow i8 global state to accumulate > 0.25 over 2000 steps, got {global_val}"
+    );
+}

@@ -402,22 +402,29 @@ fn primary_sense(senses: &[SenseCandidate]) -> Option<SenseCoord> {
 
 const SUBCATEGORY_JOIN_JACCARD: f32 = 0.60;
 const CATEGORY_JOIN_JACCARD: f32 = 0.50;
+/// Caps emergent macro categories so `|C|` fits cleanly inside Phase 3 `K_max` slots
+/// without constant slot eviction across 32k-1M token contexts.
+const MAX_EMERGENT_CATEGORIES: usize = 32;
 
 /// Resolves an unseen term purely via live binary Jaccard proximity (Section 1.6) against
 /// existing categories and subcategories:
-/// - `jaccard >= 0.55`: joins the closest existing `(category, subcategory)`.
-/// - `0.38 <= jaccard < 0.55`: creates a new subcategory inside that existing category.
-/// - `jaccard < 0.38` (or no existing categories): creates a new emergent category and subcategory.
+/// - `jaccard >= 0.60`: joins the closest existing `(category, subcategory)`.
+/// - `0.50 <= jaccard < 0.60` (or `|C| >= MAX_EMERGENT_CATEGORIES`): creates a new subcategory
+///   inside the closest existing macro category.
+/// - `jaccard < 0.50` while `|C| < MAX_EMERGENT_CATEGORIES`: creates a new emergent category.
 fn create_novel_subcategory(lexicon: &mut Lexicon, lang: &str, key: &str) -> Result<SenseCoord> {
     let term_mask = emergent_term_mask(key);
     let closest = find_closest_subcategory(lexicon, term_mask);
     let r = deterministic_unit_coord(key);
+    let at_cat_cap = lexicon.category_count() >= MAX_EMERGENT_CATEGORIES;
 
     let (cat, sub_id, final_mask) = match closest {
         Some((sub_id, cat_id, sub_mask, jaccard)) if jaccard >= SUBCATEGORY_JOIN_JACCARD => {
             (cat_id, sub_id, sub_mask)
         }
-        Some((_, cat_id, sub_mask, jaccard)) if jaccard >= CATEGORY_JOIN_JACCARD => {
+        Some((_, cat_id, sub_mask, jaccard))
+            if jaccard >= CATEGORY_JOIN_JACCARD || at_cat_cap =>
+        {
             let sub_name = format!("s_{}", lexicon.subcategories().len());
             let blended = blend_balanced_masks(sub_mask, term_mask);
             let sub_id = lexicon.get_or_create_subcategory(cat_id, &sub_name, blended)?;
