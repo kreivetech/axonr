@@ -328,7 +328,7 @@ fn main() {
     } else {
         Path::new(LEXICON_DIR).to_path_buf()
     };
-    let lex = Lexicon::load_dir_exact(&lex_source).expect("load semantic lexicon");
+    let lex = Lexicon::load_dir(&lex_source).expect("load dictionary");
     let mut tok = HybridTokenizer::new(lex, &model_cfg, 0.75).expect("create tokenizer");
     let init_subs = tok.lexicon().subcategory_count();
     println!(
