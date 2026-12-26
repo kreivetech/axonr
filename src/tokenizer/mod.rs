@@ -11,6 +11,8 @@ pub mod sense;
 use std::collections::HashMap;
 use std::path::Path;
 
+use unicode_segmentation::UnicodeSegmentation;
+
 use crate::config::ModelConfig;
 use crate::error::{AxonError, ErrorCode, Result};
 
@@ -375,7 +377,7 @@ fn segment_text_inner<'a>(
                 leading_space: pending_space,
             });
         } else {
-            split_outer_punctuation(chunk, pending_space, &mut out);
+            segment_chunk_unicode(chunk, pending_space, &mut out);
         }
         pending_space = false;
     }
@@ -390,64 +392,53 @@ fn segment_text_inner<'a>(
     out
 }
 
-/// Separates leading and trailing non-alphanumeric punctuation from `chunk` while leaving
-/// internal composites (`user_name`, `don't`, `90-60=30`, `3.14`) intact.
-///
-/// Only the first emitted piece of `chunk` receives `leading_space`.
-fn split_outer_punctuation<'a>(
+/// Splits `chunk` using Unicode UAX #29 word boundaries (`unicode-segmentation`),
+/// also breaking `'_'` so code identifiers (`user_name`), operations (`20*40`),
+/// equations (`90-60=30`), and glued prose punctuation (`there,he`, `says...butterfly`)
+/// all resolve into clean atomic tokens while preserving contractions (`don't`) and
+/// decimals (`3.14`). Only the first emitted piece receives `leading_space`.
+fn segment_chunk_unicode<'a>(
     chunk: &'a str,
     mut leading_space: bool,
     out: &mut Vec<SegmentedPiece<'a>>,
 ) {
-    let mut start = 0usize;
-    let mut end = chunk.len();
-
-    while start < end {
-        let Some(ch) = chunk[start..end].chars().next() else {
-            break;
-        };
-        if ch.is_alphanumeric() {
-            break;
+    for word_bound in chunk.split_word_bounds() {
+        if word_bound.is_empty() {
+            continue;
         }
-        let next = start + ch.len_utf8();
-        out.push(SegmentedPiece {
-            text: &chunk[start..next],
-            leading_space,
-        });
-        leading_space = false;
-        start = next;
-    }
-
-    if start >= end {
-        return;
-    }
-
-    let mut trailing: Vec<&'a str> = Vec::new();
-    while end > start {
-        let Some(ch) = chunk[start..end].chars().next_back() else {
-            break;
-        };
-        if ch.is_alphanumeric() {
-            break;
+        if !word_bound.contains('_') {
+            out.push(SegmentedPiece {
+                text: word_bound,
+                leading_space,
+            });
+            leading_space = false;
+            continue;
         }
-        let prev = end - ch.len_utf8();
-        trailing.push(&chunk[prev..end]);
-        end = prev;
-    }
-
-    if start < end {
-        out.push(SegmentedPiece {
-            text: &chunk[start..end],
-            leading_space,
-        });
-        leading_space = false;
-    }
-    for tok in trailing.into_iter().rev() {
-        out.push(SegmentedPiece {
-            text: tok,
-            leading_space,
-        });
-        leading_space = false;
+        let mut start = 0usize;
+        for (idx, ch) in word_bound.char_indices() {
+            if ch == '_' {
+                if start < idx {
+                    out.push(SegmentedPiece {
+                        text: &word_bound[start..idx],
+                        leading_space,
+                    });
+                    leading_space = false;
+                }
+                out.push(SegmentedPiece {
+                    text: &word_bound[idx..idx + 1],
+                    leading_space,
+                });
+                leading_space = false;
+                start = idx + 1;
+            }
+        }
+        if start < word_bound.len() {
+            out.push(SegmentedPiece {
+                text: &word_bound[start..],
+                leading_space,
+            });
+            leading_space = false;
+        }
     }
 }
 

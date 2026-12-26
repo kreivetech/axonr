@@ -510,3 +510,108 @@ fn pure_raw_word_list_dictionary_builds_subcategories_and_coords_in_phase1() {
     let lex_mem = Lexicon::from_terms("en", &["water", "break", "user", "name"]).expect("from_terms");
     assert!(lex_mem.lookup_exact("en", "water").is_some());
 }
+
+#[test]
+fn glued_prose_punctuation_splits_into_words_while_joiners_stay_intact() {
+    use axonr::tokenizer::segment_text;
+
+    fn pieces_text(s: &str) -> Vec<(&str, bool)> {
+        segment_text(s)
+            .into_iter()
+            .map(|p| (p.text, p.leading_space))
+            .collect()
+    }
+
+    // Glued prose punctuation must split cleanly into words and punctuation
+    assert_eq!(
+        pieces_text("there,he"),
+        vec![("there", false), (",", false), ("he", false)]
+    );
+    assert_eq!(
+        pieces_text("says...butterfly"),
+        vec![
+            ("says", false),
+            (".", false),
+            (".", false),
+            (".", false),
+            ("butterfly", false),
+        ]
+    );
+    assert_eq!(
+        pieces_text("uh...i...i'm"),
+        vec![
+            ("uh", false),
+            (".", false),
+            (".", false),
+            (".", false),
+            ("i", false),
+            (".", false),
+            (".", false),
+            (".", false),
+            ("i'm", false),
+        ]
+    );
+    assert_eq!(
+        pieces_text("else--a spoken--\"nuts"),
+        vec![
+            ("else", false),
+            ("-", false),
+            ("-", false),
+            ("a", false),
+            ("spoken", true),
+            ("-", false),
+            ("-", false),
+            ("\"", false),
+            ("nuts", false),
+        ]
+    );
+    assert_eq!(
+        pieces_text("e(x^y)=e(x)"),
+        vec![
+            ("e", false),
+            ("(", false),
+            ("x", false),
+            ("^", false),
+            ("y", false),
+            (")", false),
+            ("=", false),
+            ("e", false),
+            ("(", false),
+            ("x", false),
+            (")", false),
+        ]
+    );
+
+    // Contractions and decimals stay intact while code identifiers, hyphens, and equations split cleanly
+    assert_eq!(
+        pieces_text("don't 3.14 user_name self-control 90-60=30"),
+        vec![
+            ("don't", false),
+            ("3.14", true),
+            ("user", true),
+            ("_", false),
+            ("name", false),
+            ("self", true),
+            ("-", false),
+            ("control", false),
+            ("90", true),
+            ("-", false),
+            ("60", false),
+            ("=", false),
+            ("30", false),
+        ]
+    );
+
+    // End-to-end Phase 1 tokenization produces clean separate words with 32-of-64 bitmasks
+    let mut tok = HybridTokenizer::with_defaults(&ModelConfig::default()).expect("default tok");
+    let seq = tok
+        .tokenize("en", "Lily says...butterfly,don't stop!")
+        .expect("tokenize glued prose");
+    assert_eq!(seq.len(), 10); // Lily, says, ., ., ., butterfly, ,, don't, stop, !
+    assert!(!seq[0].leading_space);
+    assert!(seq[1].leading_space);
+    assert!(seq[8].leading_space);
+    for t in &seq {
+        assert_eq!(t.coord.bitmask.count_ones(), 32);
+    }
+}
