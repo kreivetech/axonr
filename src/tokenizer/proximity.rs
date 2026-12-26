@@ -370,8 +370,8 @@ fn primary_sense(senses: &[SenseCandidate]) -> Option<SenseCoord> {
         .map(|s| s.coord)
 }
 
-const SUBCATEGORY_JOIN_JACCARD: f32 = 0.60;
-const CATEGORY_JOIN_JACCARD: f32 = 0.46;
+const SUBCATEGORY_JOIN_JACCARD: f32 = 0.65;
+const CATEGORY_JOIN_JACCARD: f32 = 0.50;
 
 /// Resolves an unseen term purely via live binary Jaccard proximity (Section 1.6) against
 /// existing categories and subcategories:
@@ -438,9 +438,9 @@ fn emergent_term_mask(key: &str) -> u64 {
     let mut votes = [0i32; 64];
     let chars: Vec<char> = key.chars().collect();
 
-    let mut accumulate_feature = |seed: u64, weight: i32| {
+    let mut accumulate_feature = |seed: u64, weight: i32, steps: usize| {
         let mut h = seed;
-        for _ in 0..8 {
+        for _ in 0..steps {
             h ^= h >> 12;
             h ^= h << 25;
             h ^= h >> 27;
@@ -449,31 +449,43 @@ fn emergent_term_mask(key: &str) -> u64 {
         }
     };
 
-    accumulate_feature(fnv1a64(key), 2);
+    let key_steps = if chars.len() <= 2 { 24 } else { 8 };
+    accumulate_feature(fnv1a64(key), 5, key_steps);
     for w in chars.windows(2) {
         let s: String = w.iter().collect();
-        accumulate_feature(fnv1a64(&s), 3);
+        accumulate_feature(fnv1a64(&s), 3, 8);
     }
     for w in chars.windows(3) {
         let s: String = w.iter().collect();
-        accumulate_feature(fnv1a64(&s), 4);
+        accumulate_feature(fnv1a64(&s), 4, 8);
     }
     if key.chars().all(|c| c.is_ascii_digit()) {
-        accumulate_feature(0x9E37_79B9_7F4A_7C15_u64, 5);
+        accumulate_feature(0x9E37_79B9_7F4A_7C15_u64, 3, 16);
     }
 
     select_top_32_bits(&votes, fnv1a64(key))
 }
 
-/// Blends an existing subcategory mask with a new term's mask while preserving exactly 32 bits.
+/// Blends an existing subcategory mask with a new term's mask while preserving exactly 32 bits
+/// and ensuring the resulting subcategory mask stays distinct from `parent_mask` whenever
+/// `parent_mask != term_mask`.
 fn blend_balanced_masks(parent_mask: u64, term_mask: u64) -> u64 {
     let mut votes = [0i32; 64];
     for (bit, vote) in votes.iter_mut().enumerate() {
         let p = ((parent_mask >> bit) & 1) as i32;
         let t = ((term_mask >> bit) & 1) as i32;
-        *vote = p * 2 + t;
+        *vote = p + t;
     }
-    select_top_32_bits(&votes, parent_mask ^ term_mask)
+    let blended = select_top_32_bits(&votes, parent_mask ^ term_mask);
+    if blended == parent_mask && term_mask != parent_mask {
+        // Flip one bit from parent-only to term-only so sibling subcategories never collide
+        let drop_bit = (parent_mask & !term_mask).trailing_zeros();
+        let add_bit = (term_mask & !parent_mask).trailing_zeros();
+        if drop_bit < 64 && add_bit < 64 {
+            return (blended & !(1u64 << drop_bit)) | (1u64 << add_bit);
+        }
+    }
+    blended
 }
 
 fn select_top_32_bits(votes: &[i32; 64], tie_seed: u64) -> u64 {

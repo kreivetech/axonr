@@ -476,3 +476,220 @@ fn incremental_generation_session_matches_full_sequence_predict_next_exactly() {
         );
     }
 }
+
+#[test]
+fn zero_dictionary_multi_sentence_training_learns_emergent_proximity_and_answers() {
+    let model_cfg = ModelConfig {
+        num_layers: 4,
+        rank: 16,
+        k_max: 16,
+        ..ModelConfig::default()
+    };
+    let train_cfg = TrainConfig {
+        learning_rate: 2e-2,
+        beta2: 0.95,
+        weight_decay: 1e-4,
+        rms_clip: 1.0,
+        epsilon: 1e-6,
+        max_threads: 1,
+    };
+
+    let mut tok = HybridTokenizer::with_defaults(&model_cfg).expect("default tok");
+    let corpus = [
+        "User: What does the cat drink? Assistant: milk.",
+        "User: Where do you deposit money? Assistant: bank.",
+        "User: Where do you sit in the park? Assistant: bench.",
+    ];
+    let seqs: Vec<_> = corpus
+        .iter()
+        .map(|s| tok.tokenize("en", s).expect("tokenize sentence"))
+        .collect();
+    let batch_refs: Vec<&[_]> = seqs.iter().map(Vec::as_slice).collect();
+
+    // Live Jaccard proximity must spawn multiple emergent categories with zero hardcoded "dynamic"
+    assert!(tok.lexicon().category_count() > 2);
+    assert!(tok.lexicon().categories().iter().all(|c| c.name != "dynamic"));
+
+    let mut model = AxonModel::new(
+        model_cfg.clone(),
+        tok.lexicon().category_count(),
+        tok.lexicon().subcategory_count(),
+        2026,
+    )
+    .expect("model");
+    let mut trainer = Trainer::new(&model_cfg, train_cfg).expect("trainer");
+
+    let first = trainer.train_batch(&mut model, &batch_refs).expect("step 1");
+    let mut last = first;
+    for _ in 0..299 {
+        last = trainer.train_batch(&mut model, &batch_refs).expect("step");
+    }
+
+    assert!(
+        last.mean_loss < first.mean_loss * 0.25,
+        "expected convergence: first={} last={}",
+        first.mean_loss,
+        last.mean_loss
+    );
+
+    let cases = [
+        ("User: What does the cat drink? Assistant:", "milk"),
+        ("User: Where do you deposit money? Assistant:", "bank"),
+        ("User: Where do you sit in the park? Assistant:", "bench"),
+    ];
+    for (prompt_str, expected_term) in cases {
+        let prompt = tok.tokenize("en", prompt_str).expect("prompt");
+        let pred = model
+            .decode_next(&prompt, tok.lexicon(), "en")
+            .expect("decode answer");
+        assert_eq!(
+            pred.term, expected_term,
+            "prompt '{prompt_str}' decoded '{}' instead of '{expected_term}'",
+            pred.term
+        );
+        assert!(pred.leading_space);
+    }
+}
+
+#[test]
+fn zero_dictionary_arithmetic_training_learns_simple_math_answers() {
+    let model_cfg = ModelConfig {
+        num_layers: 4,
+        rank: 16,
+        k_max: 16,
+        ..ModelConfig::default()
+    };
+    let train_cfg = TrainConfig {
+        learning_rate: 2e-2,
+        beta2: 0.95,
+        weight_decay: 1e-4,
+        rms_clip: 1.0,
+        epsilon: 1e-6,
+        max_threads: 1,
+    };
+
+    let mut tok = HybridTokenizer::with_defaults(&model_cfg).expect("default tok");
+    let corpus = [
+        "User: What is 1 + 1? Assistant: 2.",
+        "User: What is 2 + 3? Assistant: 5.",
+        "User: What is 4 + 4? Assistant: 8.",
+    ];
+    let seqs: Vec<_> = corpus
+        .iter()
+        .map(|s| tok.tokenize("en", s).expect("tokenize math"))
+        .collect();
+    let batch_refs: Vec<&[_]> = seqs.iter().map(Vec::as_slice).collect();
+
+    let mut model = AxonModel::new(
+        model_cfg.clone(),
+        tok.lexicon().category_count(),
+        tok.lexicon().subcategory_count(),
+        777,
+    )
+    .expect("model");
+    let mut trainer = Trainer::new(&model_cfg, train_cfg).expect("trainer");
+
+    let first = trainer.train_batch(&mut model, &batch_refs).expect("step 1");
+    let mut last = first;
+    for _ in 0..299 {
+        last = trainer.train_batch(&mut model, &batch_refs).expect("step");
+    }
+
+    assert!(
+        last.mean_loss < first.mean_loss * 0.25,
+        "expected math convergence: first={} last={}",
+        first.mean_loss,
+        last.mean_loss
+    );
+
+    let cases = [
+        ("User: What is 1 + 1? Assistant:", "2"),
+        ("User: What is 2 + 3? Assistant:", "5"),
+        ("User: What is 4 + 4? Assistant:", "8"),
+    ];
+    for (prompt_str, expected_digit) in cases {
+        let prompt = tok.tokenize("en", prompt_str).expect("math prompt");
+        let pred = model
+            .decode_next(&prompt, tok.lexicon(), "en")
+            .expect("decode math");
+        assert_eq!(
+            pred.term, expected_digit,
+            "math prompt '{prompt_str}' decoded '{}' instead of '{expected_digit}'",
+            pred.term
+        );
+        assert!(pred.leading_space);
+    }
+}
+
+#[test]
+fn zero_dictionary_code_training_learns_programming_completions() {
+    let model_cfg = ModelConfig {
+        num_layers: 4,
+        rank: 16,
+        k_max: 16,
+        ..ModelConfig::default()
+    };
+    let train_cfg = TrainConfig {
+        learning_rate: 2e-2,
+        beta2: 0.95,
+        weight_decay: 1e-4,
+        rms_clip: 1.0,
+        epsilon: 1e-6,
+        max_threads: 1,
+    };
+
+    let mut tok = HybridTokenizer::with_defaults(&model_cfg).expect("default tok");
+    let corpus = [
+        "fn add_nums(a, b) { return a + b; }",
+        "let user_name = get_user(id);",
+        "def compute_sum(x, y): return x + y",
+    ];
+    let seqs: Vec<_> = corpus
+        .iter()
+        .map(|s| tok.tokenize("en", s).expect("tokenize code"))
+        .collect();
+    let batch_refs: Vec<&[_]> = seqs.iter().map(Vec::as_slice).collect();
+
+    let mut model = AxonModel::new(
+        model_cfg.clone(),
+        tok.lexicon().category_count(),
+        tok.lexicon().subcategory_count(),
+        909,
+    )
+    .expect("model");
+    let mut trainer = Trainer::new(&model_cfg, train_cfg).expect("trainer");
+
+    let first = trainer.train_batch(&mut model, &batch_refs).expect("step 1");
+    let mut last = first;
+    for _ in 0..299 {
+        last = trainer.train_batch(&mut model, &batch_refs).expect("step");
+    }
+
+    assert!(
+        last.mean_loss < first.mean_loss * 0.25,
+        "expected code convergence: first={} last={}",
+        first.mean_loss,
+        last.mean_loss
+    );
+
+    let cases = [
+        ("fn add_nums(a, b) { return a +", "b", true),
+        ("let user_name = get_user(", "id", false),
+        ("def compute_sum(x, y): return x +", "y", true),
+    ];
+    for (prompt_str, expected_tok, expected_space) in cases {
+        let prompt = tok.tokenize("en", prompt_str).expect("code prompt");
+        let pred = model
+            .decode_next(&prompt, tok.lexicon(), "en")
+            .expect("decode code");
+        assert_eq!(
+            pred.term, expected_tok,
+            "code prompt '{prompt_str}' decoded '{}' instead of '{expected_tok}'",
+            pred.term
+        );
+        assert_eq!(
+            pred.leading_space, expected_space,
+            "code prompt '{prompt_str}' leading_space mismatch"
+        );
+    }
+}
