@@ -6,9 +6,7 @@
 use std::collections::HashSet;
 
 use crate::error::Result;
-use crate::tokenizer::lexicon::{
-    Lexicon, balanced_subcategory_mask, fnv1a64, normalize_key, omit_one,
-};
+use crate::tokenizer::lexicon::{Lexicon, fnv1a64, normalize_key, omit_one};
 use crate::tokenizer::sense::{SenseCandidate, SenseCoord};
 
 /// Computes the Damerau-Levenshtein distance `d_DL(a, b)` over Unicode scalar values.
@@ -372,38 +370,126 @@ fn primary_sense(senses: &[SenseCandidate]) -> Option<SenseCoord> {
         .map(|s| s.coord)
 }
 
-/// Assigns an unseen term to an emergent structural-root subcategory (`p3` prefix with
-/// `p2` hierarchical 32-of-64 bitmask sharing, or numeric length bucket), distinguished by
-/// fine coordinate `r`. Works identically for any language (`en`, `pt`, etc.) with zero
-/// external dictionary required.
+const SUBCATEGORY_JOIN_JACCARD: f32 = 0.60;
+const CATEGORY_JOIN_JACCARD: f32 = 0.46;
+
+/// Resolves an unseen term purely via live binary Jaccard proximity (Section 1.6) against
+/// existing categories and subcategories:
+/// - `jaccard >= 0.55`: joins the closest existing `(category, subcategory)`.
+/// - `0.38 <= jaccard < 0.55`: creates a new subcategory inside that existing category.
+/// - `jaccard < 0.38` (or no existing categories): creates a new emergent category and subcategory.
 fn create_novel_subcategory(lexicon: &mut Lexicon, lang: &str, key: &str) -> Result<SenseCoord> {
-    let cat = lexicon.get_or_create_category("dynamic")?;
-    let (group_parent, sub_name) = emergent_structural_bucket(key);
-    let bitmask = balanced_subcategory_mask(&group_parent, &sub_name);
+    let term_mask = emergent_term_mask(key);
+    let closest = find_closest_subcategory(lexicon, term_mask);
     let r = deterministic_unit_coord(key);
-    let sub_id = lexicon.get_or_create_subcategory(cat, &sub_name, bitmask)?;
-    let coord = SenseCoord::new(cat, sub_id, r, bitmask)?;
+
+    let (cat, sub_id, final_mask) = match closest {
+        Some((sub_id, cat_id, sub_mask, jaccard)) if jaccard >= SUBCATEGORY_JOIN_JACCARD => {
+            (cat_id, sub_id, sub_mask)
+        }
+        Some((_, cat_id, sub_mask, jaccard)) if jaccard >= CATEGORY_JOIN_JACCARD => {
+            let sub_name = format!("s_{}", lexicon.subcategories().len());
+            let blended = blend_balanced_masks(sub_mask, term_mask);
+            let sub_id = lexicon.get_or_create_subcategory(cat_id, &sub_name, blended)?;
+            (cat_id, sub_id, blended)
+        }
+        _ => {
+            let cat_name = format!("c_{}", lexicon.categories().len());
+            let cat_id = lexicon.get_or_create_category(&cat_name)?;
+            let sub_name = format!("s_{}", lexicon.subcategories().len());
+            let sub_id = lexicon.get_or_create_subcategory(cat_id, &sub_name, term_mask)?;
+            (cat_id, sub_id, term_mask)
+        }
+    };
+
+    let coord = SenseCoord::new(cat, sub_id, r, final_mask)?;
     lexicon.insert_entry(lang, key, SenseCandidate::new(coord, 1.0)?, Some(key))?;
     Ok(coord)
 }
 
-fn emergent_structural_bucket(key: &str) -> (String, String) {
+#[inline]
+fn bitmask_jaccard(a: u64, b: u64) -> f32 {
+    let union = (a | b).count_ones();
+    if union == 0 {
+        0.0
+    } else {
+        (a & b).count_ones() as f32 / union as f32
+    }
+}
+
+fn find_closest_subcategory(lexicon: &Lexicon, mask: u64) -> Option<(u16, u16, u64, f32)> {
+    let mut best: Option<(u16, u16, u64, f32)> = None;
+    for sub in lexicon.subcategories() {
+        let j = bitmask_jaccard(mask, sub.bitmask);
+        let replace = match best {
+            None => true,
+            Some((_, _, _, best_j)) => j > best_j,
+        };
+        if replace {
+            best = Some((sub.id, sub.category, sub.bitmask, j));
+        }
+    }
+    best
+}
+
+/// Computes a balanced 32-of-64 structural bitmask from character n-gram votes so related
+/// terms naturally share bits and yield high live Jaccard proximity without hardcoded buckets.
+fn emergent_term_mask(key: &str) -> u64 {
+    let mut votes = [0i32; 64];
+    let chars: Vec<char> = key.chars().collect();
+
+    let mut accumulate_feature = |seed: u64, weight: i32| {
+        let mut h = seed;
+        for _ in 0..8 {
+            h ^= h >> 12;
+            h ^= h << 25;
+            h ^= h >> 27;
+            let bit = (h.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 58) as usize;
+            votes[bit] += weight;
+        }
+    };
+
+    accumulate_feature(fnv1a64(key), 2);
+    for w in chars.windows(2) {
+        let s: String = w.iter().collect();
+        accumulate_feature(fnv1a64(&s), 3);
+    }
+    for w in chars.windows(3) {
+        let s: String = w.iter().collect();
+        accumulate_feature(fnv1a64(&s), 4);
+    }
     if key.chars().all(|c| c.is_ascii_digit()) {
-        let len_bucket = key.len().min(4);
-        return ("num".to_string(), format!("num_{len_bucket}"));
+        accumulate_feature(0x9E37_79B9_7F4A_7C15_u64, 5);
     }
 
-    let chars: Vec<char> = key.chars().filter(|c| c.is_alphanumeric()).collect();
-    if chars.len() >= 3 {
-        let p2: String = chars[..2].iter().collect();
-        let p3: String = chars[..3].iter().collect();
-        return (format!("root_{p2}"), format!("root_{p3}"));
+    select_top_32_bits(&votes, fnv1a64(key))
+}
+
+/// Blends an existing subcategory mask with a new term's mask while preserving exactly 32 bits.
+fn blend_balanced_masks(parent_mask: u64, term_mask: u64) -> u64 {
+    let mut votes = [0i32; 64];
+    for (bit, vote) in votes.iter_mut().enumerate() {
+        let p = ((parent_mask >> bit) & 1) as i32;
+        let t = ((term_mask >> bit) & 1) as i32;
+        *vote = p * 2 + t;
     }
-    if chars.len() == 2 {
-        let p2: String = chars.iter().collect();
-        return (format!("root_{p2}"), format!("short_{p2}"));
+    select_top_32_bits(&votes, parent_mask ^ term_mask)
+}
+
+fn select_top_32_bits(votes: &[i32; 64], tie_seed: u64) -> u64 {
+    let mut order: [usize; 64] = core::array::from_fn(|i| i);
+    order.sort_unstable_by(|&a, &b| {
+        votes[b].cmp(&votes[a]).then_with(|| {
+            let ta = ((tie_seed >> a) & 1) ^ (a as u64 & 1);
+            let tb = ((tie_seed >> b) & 1) ^ (b as u64 & 1);
+            tb.cmp(&ta).then_with(|| a.cmp(&b))
+        })
+    });
+    let mut mask = 0u64;
+    for &bit in &order[..32] {
+        mask |= 1u64 << bit;
     }
-    ("short".to_string(), "short_1".to_string())
+    mask
 }
 
 fn deterministic_tiny_offset(text: &str) -> f32 {

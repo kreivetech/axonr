@@ -16,12 +16,13 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{AxonError, ErrorCode, Result};
+use crate::tokenizer::DEFAULT_SIMILARITY_THRESHOLD;
 use crate::tokenizer::lexicon::{Lexicon, balanced_subcategory_mask};
+use crate::tokenizer::proximity::resolve_term_candidates;
 use crate::tokenizer::sense::{SenseCandidate, SenseCoord};
 
 const CATEGORIES_FILE: &str = "categories.tsv";
 const SUBCATEGORIES_FILE: &str = "subcategories.tsv";
-const RAW_SUBCAT_BUCKET_SIZE: usize = 48;
 
 /// Loads a [`Lexicon`] from a directory of TSV dictionary files, pre-populating default
 /// symbols before applying directory definitions.
@@ -226,9 +227,9 @@ fn load_language_file(lex: &mut Lexicon, lang: &str, path: &Path) -> Result<()> 
     Ok(())
 }
 
-/// Groups plain string-array dictionary entries inside Phase 1 itself into
-/// granular subcategories (`<= RAW_SUBCAT_BUCKET_SIZE` terms) with balanced 32-of-64
-/// bitmasks and evenly spaced fine coordinates `r`.
+/// Resolves plain string-array dictionary entries inside Phase 1 itself via live
+/// proximity (Damerau-Levenshtein, morphology, and Jaccard bitmask clustering) into
+/// emergent categories, subcategories, balanced 32-of-64 bitmasks, and fine coordinates `r`.
 pub(crate) fn populate_raw_dictionary_terms(
     lex: &mut Lexicon,
     lang: &str,
@@ -245,23 +246,14 @@ pub(crate) fn populate_raw_dictionary_terms(
         return Ok(());
     }
 
-    let cat_id = lex.get_or_create_category("lexical")?;
-    for (bucket_idx, chunk) in raw_terms.chunks(RAW_SUBCAT_BUCKET_SIZE).enumerate() {
-        let sub_name = format!("lex_{bucket_idx:04}");
-        let mask = balanced_subcategory_mask("lexical", &sub_name);
-        let sub_id = lex.get_or_create_subcategory(cat_id, &sub_name, mask)?;
-        let denom = chunk.len() as f32 + 1.0;
-
-        for (idx, term) in chunk.iter().enumerate() {
-            let r = (idx as f32 + 1.0) / denom;
-            let coord = SenseCoord::new(cat_id, sub_id, r, mask)?;
-            let cand = SenseCandidate::new(coord, 1.0)?;
-            let anchor = if lang == "en" {
-                Some(term.as_str())
-            } else {
-                None
-            };
-            lex.insert_entry(lang, term, cand, anchor)?;
+    let anchor = if lang == "en" { Some(()) } else { None };
+    for term in &raw_terms {
+        let candidates = resolve_term_candidates(lex, lang, term, DEFAULT_SIMILARITY_THRESHOLD)?;
+        if lex.lookup_exact(lang, term).is_none() {
+            let en_anchor = anchor.map(|()| term.as_str());
+            for cand in candidates {
+                lex.insert_entry(lang, term, cand, en_anchor)?;
+            }
         }
     }
 

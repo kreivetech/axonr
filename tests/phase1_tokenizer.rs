@@ -615,3 +615,33 @@ fn glued_prose_punctuation_splits_into_words_while_joiners_stay_intact() {
         assert_eq!(t.coord.bitmask.count_ones(), 32);
     }
 }
+
+#[test]
+fn unseen_terms_create_emergent_categories_via_live_jaccard_proximity() {
+    let mut tok = HybridTokenizer::with_defaults(&ModelConfig::default()).expect("default tok");
+    let cats_before = tok.lexicon().category_count();
+
+    // Feed genuinely distinct unseen words; live Jaccard proximity must spawn multiple
+    // emergent categories rather than collapsing everything into one hardcoded bucket.
+    let distinct = tok
+        .tokenize(
+            "en",
+            "quantum xylophone umbrella flamingo telescope",
+        )
+        .expect("distinct unseen");
+    assert_eq!(distinct.len(), 5);
+    assert!(
+        tok.lexicon().category_count() > cats_before + 1,
+        "expected multiple emergent categories, got before={cats_before} after={}",
+        tok.lexicon().category_count()
+    );
+    for cat in tok.lexicon().categories() {
+        assert_ne!(cat.name, "dynamic");
+    }
+
+    // Related structural terms must gravitate to the same category via live proximity
+    let base = tok.tokenize("en", "astrophotography").expect("astro1")[0];
+    let related = tok.tokenize("en", "astrophotographer").expect("astro2")[0];
+    assert_eq!(base.coord.category, related.coord.category);
+    assert!(proximity(&base.coord, &related.coord, 0.75) > 0.4);
+}
