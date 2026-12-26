@@ -420,21 +420,6 @@ pub(crate) fn balanced_subcategory_mask(cat: &str, sub: &str) -> u64 {
     u64::from(lo) | (u64::from(hi) << 32)
 }
 
-/// Derives a balanced 32-of-64 signature for a dynamically created standalone subcategory.
-pub(crate) fn balanced_mask_from_text(text: &str) -> u64 {
-    let mut state = fnv1a64(text);
-    let mut indices: [u8; 64] = core::array::from_fn(|i| i as u8);
-    for i in (1..64).rev() {
-        let j = (splitmix64_next(&mut state) as usize) % (i + 1);
-        indices.swap(i, j);
-    }
-    let mut mask = 0u64;
-    for &bit in &indices[..32] {
-        mask |= 1u64 << bit;
-    }
-    mask
-}
-
 /// Combines component bitmasks into a composite signature without bitwise-OR saturation.
 ///
 /// - When the union of component masks has `<= 32` set bits (e.g., low-density custom

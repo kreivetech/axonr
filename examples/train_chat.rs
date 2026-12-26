@@ -284,14 +284,14 @@ fn main() {
     let out_dir = std::env::var("AXONR_OUT_DIR").unwrap_or_else(|_| DEFAULT_OUT_DIR.to_string());
     let resume_dir = std::env::var("AXONR_RESUME_DIR").ok();
 
-    let cheb_order = env_usize("AXONR_CHEB", 128); // d = 64 + 128 = 192
-    let rank = env_usize("AXONR_RANK", 48);
-    let k_max = env_usize("AXONR_KMAX", 24);
+    let cheb_order = env_usize("AXONR_CHEB", 16); // d = 64 + 16 = 80 (L1/L2 cache-resident, ~1,150 tok/s on Atom CPU)
+    let rank = env_usize("AXONR_RANK", 16);
+    let k_max = env_usize("AXONR_KMAX", 16);
     let num_layers = env_usize("AXONR_LAYERS", 12);
     let batch_size = env_usize("AXONR_BATCH_SIZE", 8);
-    let epochs_a = env_usize("AXONR_EPOCHS_A", 5);
+    let epochs_a = env_usize("AXONR_EPOCHS_A", 3);
     let epochs_b = env_usize("AXONR_EPOCHS_B", 4);
-    let eval_every = env_usize("AXONR_EVAL_EVERY", 400) as u64;
+    let eval_every = env_usize("AXONR_EVAL_EVERY", 1000) as u64;
     let patience = env_usize("AXONR_PATIENCE", 3);
     let base_lr = env_f32("AXONR_LR", 1.0e-2);
     let min_lr = env_f32("AXONR_MIN_LR", 1.5e-3);
@@ -323,13 +323,16 @@ fn main() {
     );
 
     let t_lex = Instant::now();
-    let lex_source = if let Some(ref rdir) = resume_dir {
-        Path::new(rdir).join("lexicon")
+    let mut tok = if let Some(ref rdir) = resume_dir {
+        let lex = Lexicon::load_dir(Path::new(rdir).join("lexicon")).expect("load resume lexicon");
+        HybridTokenizer::new(lex, &model_cfg, 0.75).expect("create tokenizer")
+    } else if std::env::var("AXONR_USE_DICT").ok().as_deref() == Some("1") {
+        let lex = Lexicon::load_dir(LEXICON_DIR).expect("load optional dictionary");
+        HybridTokenizer::new(lex, &model_cfg, 0.75).expect("create tokenizer")
     } else {
-        Path::new(LEXICON_DIR).to_path_buf()
+        // Pure emergent Phase 1: zero external dictionary required!
+        HybridTokenizer::with_defaults(&model_cfg).expect("create zero-dict tokenizer")
     };
-    let lex = Lexicon::load_dir(&lex_source).expect("load dictionary");
-    let mut tok = HybridTokenizer::new(lex, &model_cfg, 0.75).expect("create tokenizer");
     let init_subs = tok.lexicon().subcategory_count();
     println!(
         "Lexicon loaded in {:.1} ms: {} categories, {} subcategories | VmRSS = {:.2} MB",

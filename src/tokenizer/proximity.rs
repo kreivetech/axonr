@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 use crate::error::Result;
 use crate::tokenizer::lexicon::{
-    Lexicon, balanced_mask_from_text, fnv1a64, normalize_key, omit_one,
+    Lexicon, balanced_subcategory_mask, fnv1a64, normalize_key, omit_one,
 };
 use crate::tokenizer::sense::{SenseCandidate, SenseCoord};
 
@@ -372,20 +372,38 @@ fn primary_sense(senses: &[SenseCandidate]) -> Option<SenseCoord> {
         .map(|s| s.coord)
 }
 
-const NOVEL_DYNAMIC_BUCKETS: u64 = 64;
-
-/// Assigns an unseen novel term to one of `NOVEL_DYNAMIC_BUCKETS` balanced dynamic
-/// subcategories distinguished by fine coordinate `r`, keeping `|S|` bounded on noisy text.
+/// Assigns an unseen term to an emergent structural-root subcategory (`p3` prefix with
+/// `p2` hierarchical 32-of-64 bitmask sharing, or numeric length bucket), distinguished by
+/// fine coordinate `r`. Works identically for any language (`en`, `pt`, etc.) with zero
+/// external dictionary required.
 fn create_novel_subcategory(lexicon: &mut Lexicon, lang: &str, key: &str) -> Result<SenseCoord> {
     let cat = lexicon.get_or_create_category("dynamic")?;
-    let bucket = fnv1a64(key) % NOVEL_DYNAMIC_BUCKETS;
-    let bucket_name = format!("novel_{bucket:02}");
-    let bitmask = fnv1a_sparse_mask(&bucket_name);
+    let (group_parent, sub_name) = emergent_structural_bucket(key);
+    let bitmask = balanced_subcategory_mask(&group_parent, &sub_name);
     let r = deterministic_unit_coord(key);
-    let sub_id = lexicon.get_or_create_subcategory(cat, &bucket_name, bitmask)?;
+    let sub_id = lexicon.get_or_create_subcategory(cat, &sub_name, bitmask)?;
     let coord = SenseCoord::new(cat, sub_id, r, bitmask)?;
     lexicon.insert_entry(lang, key, SenseCandidate::new(coord, 1.0)?, Some(key))?;
     Ok(coord)
+}
+
+fn emergent_structural_bucket(key: &str) -> (String, String) {
+    if key.chars().all(|c| c.is_ascii_digit()) {
+        let len_bucket = key.len().min(4);
+        return ("num".to_string(), format!("num_{len_bucket}"));
+    }
+
+    let chars: Vec<char> = key.chars().filter(|c| c.is_alphanumeric()).collect();
+    if chars.len() >= 3 {
+        let p2: String = chars[..2].iter().collect();
+        let p3: String = chars[..3].iter().collect();
+        return (format!("root_{p2}"), format!("root_{p3}"));
+    }
+    if chars.len() == 2 {
+        let p2: String = chars.iter().collect();
+        return (format!("root_{p2}"), format!("short_{p2}"));
+    }
+    ("short".to_string(), "short_1".to_string())
 }
 
 fn deterministic_tiny_offset(text: &str) -> f32 {
@@ -396,10 +414,4 @@ fn deterministic_tiny_offset(text: &str) -> f32 {
 fn deterministic_unit_coord(text: &str) -> f32 {
     let h = fnv1a64(text);
     ((h % 10_000) as f32) / 10_000.0
-}
-
-/// Produces a balanced 64-bit signature (32 ones, 32 zeros) from FNV-1a hash
-/// so dynamic subcategories never suffer sparse-bit bias during decoding.
-fn fnv1a_sparse_mask(text: &str) -> u64 {
-    balanced_mask_from_text(text)
 }
