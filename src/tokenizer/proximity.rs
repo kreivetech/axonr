@@ -75,7 +75,8 @@ pub fn orthographic_similarity(a: &str, b: &str) -> f32 {
 }
 
 /// Resolves a raw term against `lexicon` using exact match, orthographic proximity,
-/// dynamic composite subcategory derivation, or morphological variation before emission.
+/// language-agnostic close-root variation, dynamic composite subcategory derivation, or
+/// bounded dynamic bucketing before emission (Section 1.3).
 pub fn resolve_term_candidates(
     lexicon: &mut Lexicon,
     lang: &str,
@@ -92,8 +93,16 @@ pub fn resolve_term_candidates(
         return Ok(near);
     }
 
-    // Section 1.3 item 1: morphological inflections stay in the root's subcategory with shifted r
-    // before falling back to Section 1.3 item 2 (multi-component composition like "userName").
+    // Compound identifiers with camelCase transitions (e.g. "userName") or internal symbols
+    // (e.g. "user_name") compose naturally from their dictionary components first.
+    if has_composite_boundary(raw_term)
+        && let Some(composed) = try_compose_from_components(lexicon, lang, &key)?
+    {
+        return Ok(vec![SenseCandidate::new(composed, 1.0)?]);
+    }
+
+    // Section 1.3 item 1: close-root variation (1..=3 chars longer than a known root)
+    // stays in the root's subcategory with shifted r, without hardcoded language rules.
     if let Some(inflected) = find_morphological_variation(lexicon, lang, &key) {
         return Ok(inflected);
     }
@@ -104,6 +113,21 @@ pub fn resolve_term_candidates(
 
     let created = create_novel_subcategory(lexicon, lang, &key)?;
     Ok(vec![SenseCandidate::new(created, 1.0)?])
+}
+
+#[inline]
+fn has_composite_boundary(raw_term: &str) -> bool {
+    let mut prev_lower = false;
+    for ch in raw_term.chars() {
+        if !ch.is_alphanumeric() {
+            return true;
+        }
+        if prev_lower && ch.is_uppercase() {
+            return true;
+        }
+        prev_lower = ch.is_lowercase();
+    }
+    false
 }
 
 fn lookup_with_en_fallback<'a>(
@@ -180,62 +204,29 @@ fn search_lang_morphology(
         return;
     };
 
-    // O(1) direct inflectional stem probes (strictly real morphological suffixes so
-    // compound identifiers like "userName" still compose naturally in Section 1.3 item 2).
-    if key.chars().count() < 4 || !key.chars().all(char::is_alphabetic) {
+    // Language-agnostic O(3) root-prefix probe (Section 1.3 item 1):
+    // checks if `key` extends a known >= 3-char root by 1..=3 characters,
+    // without hardcoded per-language suffix tables.
+    let chars: Vec<char> = key.chars().collect();
+    let len = chars.len();
+    if len < 4 || !chars.iter().all(|ch| ch.is_alphabetic()) {
         return;
     }
 
-    let mut consider = |cand_term: &str| {
-        if cand_term.chars().count() < 3 {
-            return;
+    for drop in 1..=3usize {
+        if len <= drop || (len - drop) < 3 {
+            continue;
         }
-        if let Some(senses) = entries.get(cand_term) {
-            let sim = orthographic_similarity(key, cand_term);
+        let prefix: String = chars[..(len - drop)].iter().collect();
+        if let Some(senses) = entries.get(&prefix) {
+            let sim = orthographic_similarity(key, &prefix);
             let replace = match best {
                 Some((best_sim, _)) => sim > *best_sim,
                 None => true,
             };
             if replace {
-                *best = Some((sim, apply_variation_shift(senses, key, cand_term)));
+                *best = Some((sim, apply_variation_shift(senses, key, &prefix)));
             }
-        }
-    };
-
-    // 1. Regular English inflection suffixes (O(1) direct lookups)
-    for suffix in ["ing", "ed", "es", "er", "est", "ly", "s"] {
-        if let Some(stem) = key.strip_suffix(suffix) {
-            consider(stem);
-        }
-    }
-
-    // 2. Spelling-change stems: -ies/-ied -> -y, dropped silent 'e', doubled final consonant
-    if let Some(stem) = key.strip_suffix("ies").or_else(|| key.strip_suffix("ied"))
-        && stem.chars().count() >= 2
-    {
-        let mut root = String::with_capacity(stem.len() + 1);
-        root.push_str(stem);
-        root.push('y');
-        consider(&root);
-    }
-
-    if let Some(stem) = key
-        .strip_suffix("ing")
-        .or_else(|| key.strip_suffix("ed"))
-        .or_else(|| key.strip_suffix("er"))
-        .or_else(|| key.strip_suffix("est"))
-        && stem.chars().count() >= 2
-    {
-        let mut with_e = String::with_capacity(stem.len() + 1);
-        with_e.push_str(stem);
-        with_e.push('e');
-        consider(&with_e);
-
-        let stem_chars: Vec<char> = stem.chars().collect();
-        let slen = stem_chars.len();
-        if slen >= 3 && stem_chars[slen - 1] == stem_chars[slen - 2] {
-            let undoubled: String = stem_chars[..(slen - 1)].iter().collect();
-            consider(&undoubled);
         }
     }
 }
@@ -381,12 +372,17 @@ fn primary_sense(senses: &[SenseCandidate]) -> Option<SenseCoord> {
         .map(|s| s.coord)
 }
 
-/// Creates a deterministic dynamic subcategory for a completely unseen novel term.
+const NOVEL_DYNAMIC_BUCKETS: u64 = 64;
+
+/// Assigns an unseen novel term to one of `NOVEL_DYNAMIC_BUCKETS` balanced dynamic
+/// subcategories distinguished by fine coordinate `r`, keeping `|S|` bounded on noisy text.
 fn create_novel_subcategory(lexicon: &mut Lexicon, lang: &str, key: &str) -> Result<SenseCoord> {
     let cat = lexicon.get_or_create_category("dynamic")?;
-    let bitmask = fnv1a_sparse_mask(key);
+    let bucket = fnv1a64(key) % NOVEL_DYNAMIC_BUCKETS;
+    let bucket_name = format!("novel_{bucket:02}");
+    let bitmask = fnv1a_sparse_mask(&bucket_name);
     let r = deterministic_unit_coord(key);
-    let sub_id = lexicon.get_or_create_subcategory(cat, key, bitmask)?;
+    let sub_id = lexicon.get_or_create_subcategory(cat, &bucket_name, bitmask)?;
     let coord = SenseCoord::new(cat, sub_id, r, bitmask)?;
     lexicon.insert_entry(lang, key, SenseCandidate::new(coord, 1.0)?, Some(key))?;
     Ok(coord)

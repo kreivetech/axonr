@@ -434,3 +434,45 @@ fn whitespace_tokens_punctuation_splitting_and_fast_caches_work_end_to_end() {
     assert!(reloaded_lex.lookup_exact("en", "\t").is_some());
     assert!(reloaded_lex.lookup_exact("en", "\\").is_some());
 }
+
+#[test]
+fn novel_terms_stay_bounded_and_registered_outer_punctuation_stays_whole() {
+    let mut tok = build_multilingual_tokenizer();
+
+    // Register "c++" as a real multi-char entry containing outer punctuation;
+    // Section 1.3 pre-split lookup must keep "c++" whole instead of splitting '+' twice.
+    let cat_tech = tok.lexicon_mut().get_or_create_category("tech").expect("tech");
+    let mask_cpp = 0x5555_AAAA_0F0F_F0F0_u64;
+    let sub_cpp = tok
+        .lexicon_mut()
+        .get_or_create_subcategory(cat_tech, "lang", mask_cpp)
+        .expect("sub");
+    let c_cpp = SenseCoord::new(cat_tech, sub_cpp, 0.42, mask_cpp).expect("c_cpp");
+    tok.lexicon_mut()
+        .insert_entry("en", "c++", SenseCandidate::new(c_cpp, 1.0).expect("s"), Some("c++"))
+        .expect("ins c++");
+
+    let cpp_seq = tok.tokenize("en", "c++ water.").expect("c++ water.");
+    assert_eq!(cpp_seq.len(), 3); // "c++", " water", "."
+    assert_eq!(cpp_seq[0].coord, c_cpp);
+    assert!(!cpp_seq[0].leading_space);
+    assert!(cpp_seq[1].leading_space);
+    assert!(!cpp_seq[2].leading_space);
+
+    // 150 distinct unseen novel words must bucket into <= 64 balanced dynamic subcategories
+    let subs_before = tok.lexicon().subcategory_count();
+    let noisy: String = (0..150)
+        .map(|i| format!("zxqvterm{i:03}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let noisy_toks = tok.tokenize("en", &noisy).expect("noisy");
+    assert_eq!(noisy_toks.len(), 150);
+    let subs_added = tok.lexicon().subcategory_count() - subs_before;
+    assert!(
+        subs_added <= 64,
+        "expected bounded <= 64 novel subcategories, got {subs_added}"
+    );
+    for t in &noisy_toks {
+        assert_eq!(t.coord.bitmask.count_ones(), 32);
+    }
+}

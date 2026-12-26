@@ -127,12 +127,11 @@ impl HybridTokenizer {
     /// - Outer punctuation splits cleanly (`"lily."` -> `"lily"`, `"."`) while preserving
     ///   internal composites (`"userName"`, `"user_name"`, `"don't"`, `"90-60=30"`).
     pub fn tokenize(&mut self, lang: &str, text: &str) -> Result<Vec<ResolvedToken>> {
-        let pieces = segment_text(text);
+        let lang_norm = lang.to_lowercase();
+        let pieces = segment_text_with_lexicon(text, &self.lexicon, &lang_norm);
         if pieces.is_empty() {
             return Err(AxonError::new(ErrorCode::EmptyInput));
         }
-
-        let lang_norm = lang.to_lowercase();
         let mut slot_kinds: Vec<(SlotKind, bool)> = Vec::with_capacity(pieces.len());
         let mut non_ws_candidates: Vec<Vec<SenseCandidate>> = Vec::with_capacity(pieces.len());
 
@@ -278,6 +277,23 @@ fn fast_single_ascii_token(
 ///   `"$"` + `"100"`) while internal composites (`"userName"`, `"user_name"`, `"don't"`,
 ///   `"90-60=30"`) remain intact.
 pub fn segment_text(text: &str) -> Vec<SegmentedPiece<'_>> {
+    segment_text_inner(text, None)
+}
+
+/// Segments raw text while consulting `lexicon` before splitting outer boundary
+/// punctuation (Section 1.3 -> 1.4), so registered terms like `"dr."` or `"c++"` remain whole.
+pub fn segment_text_with_lexicon<'a>(
+    text: &'a str,
+    lexicon: &Lexicon,
+    lang: &str,
+) -> Vec<SegmentedPiece<'a>> {
+    segment_text_inner(text, Some((lexicon, lang)))
+}
+
+fn segment_text_inner<'a>(
+    text: &'a str,
+    lex_ctx: Option<(&Lexicon, &str)>,
+) -> Vec<SegmentedPiece<'a>> {
     if text.trim().is_empty() {
         return Vec::new();
     }
@@ -351,7 +367,16 @@ pub fn segment_text(text: &str) -> Vec<SegmentedPiece<'_>> {
             i += ch.len_utf8();
         }
         let chunk = &text[start..i];
-        split_outer_punctuation(chunk, pending_space, &mut out);
+        if let Some((lex, lang)) = lex_ctx
+            && has_exact_entry(lex, lang, chunk)
+        {
+            out.push(SegmentedPiece {
+                text: chunk,
+                leading_space: pending_space,
+            });
+        } else {
+            split_outer_punctuation(chunk, pending_space, &mut out);
+        }
         pending_space = false;
     }
 
@@ -424,4 +449,11 @@ fn split_outer_punctuation<'a>(
         });
         leading_space = false;
     }
+}
+
+#[inline]
+fn has_exact_entry(lexicon: &Lexicon, lang: &str, chunk: &str) -> bool {
+    let key = chunk.to_lowercase();
+    lexicon.lookup_exact(lang, &key).is_some()
+        || (!lang.eq_ignore_ascii_case("en") && lexicon.lookup_exact("en", &key).is_some())
 }
