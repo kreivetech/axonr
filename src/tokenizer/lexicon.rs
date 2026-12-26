@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::error::{AxonError, ErrorCode, Result};
-use crate::tokenizer::io::{load_lexicon_dir, save_lexicon_dir};
+use crate::tokenizer::io::{load_lexicon_dir, populate_raw_dictionary_terms, save_lexicon_dir};
 use crate::tokenizer::sense::{SenseCandidate, SenseCoord};
 
 /// Metadata describing a macro category in the dynamic set `C`.
@@ -52,6 +52,16 @@ impl Lexicon {
     /// Creates an empty dynamic lexicon.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a [`Lexicon`] directly from a plain array of dictionary strings (`&[S]`)
+    /// for language `lang` (pre-populating default symbols/whitespace), letting Phase 1
+    /// derive subcategories, balanced 32-of-64 bitmasks, and fine coordinates `r`.
+    pub fn from_terms<S: AsRef<str>>(lang: &str, terms: &[S]) -> Result<Self> {
+        let mut lex = Self::with_default_symbols()?;
+        let owned: Vec<String> = terms.iter().map(|s| s.as_ref().to_string()).collect();
+        populate_raw_dictionary_terms(&mut lex, &lang.to_lowercase(), owned)?;
+        Ok(lex)
     }
 
     /// Loads a [`Lexicon`] from a directory of TSV dictionary files (`categories.tsv`,

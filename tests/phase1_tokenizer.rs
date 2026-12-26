@@ -476,3 +476,37 @@ fn novel_terms_stay_bounded_and_registered_outer_punctuation_stays_whole() {
         assert_eq!(t.coord.bitmask.count_ones(), 32);
     }
 }
+
+#[test]
+fn pure_raw_word_list_dictionary_builds_subcategories_and_coords_in_phase1() {
+    let dir = std::env::temp_dir().join(format!("axonr_raw_dict_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+
+    // Plain JSON string-array English dictionary with ZERO pre-computed categories, bitmasks, or r
+    std::fs::write(
+        dir.join("en.json"),
+        r#"["water", "break", "user", "name", "apple"]"#,
+    )
+    .expect("write en.json");
+
+    let cfg = ModelConfig::default();
+    let mut tok = HybridTokenizer::from_lexicon_dir(&dir, &cfg).expect("load raw json array");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Phase 1 built balanced 32-bit subcategories itself and handles exact, typo, morphology, and composition
+    let seq = tok
+        .tokenize("en", "watre breaking userName.")
+        .expect("tokenize raw");
+    assert_eq!(seq.len(), 4); // watre->water, breaking->break, userName->comp, .
+    for t in &seq {
+        assert_eq!(t.coord.bitmask.count_ones(), 32);
+    }
+    let exact_break = tok.tokenize("en", "break").expect("break");
+    assert_eq!(seq[1].coord.subcategory, exact_break[0].coord.subcategory);
+    assert_ne!(seq[1].coord.coord, exact_break[0].coord.coord);
+
+    // Also verify direct in-memory string-array constructor Lexicon::from_terms
+    let lex_mem = Lexicon::from_terms("en", &["water", "break", "user", "name"]).expect("from_terms");
+    assert!(lex_mem.lookup_exact("en", "water").is_some());
+}

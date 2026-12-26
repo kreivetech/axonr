@@ -1,10 +1,13 @@
 //! Directory-based lexicon persistence (`load_dir` and `save_dir`) using a lightweight,
-//! human-inspectable TSV format with zero external dependencies.
+//! human-inspectable format with zero external dependencies.
 //!
-//! Point training or inference directly at a directory containing:
-//! - `categories.tsv` (optional): one category name per line
-//! - `subcategories.tsv` (optional): `category \t subcategory \t 0xHEX_BITMASK`
-//! - `<lang>.tsv` (e.g., `en.tsv`, `pt.tsv`): `term \t category \t subcategory \t r \t prior [\t en_anchor]`
+//! Point training or inference directly at a directory containing either:
+//! - A pure string-array dictionary (`<lang>.json` as `["word1", "word2", ...]`,
+//!   `<lang>.txt`, or 1-column `<lang>.tsv`), from which Phase 1 derives categories,
+//!   granular subcategories (`<= 48` terms), balanced 32-of-64 bitmasks, and fine
+//!   coordinates `r` directly in Rust; or
+//! - A saved/structured lexicon (`categories.tsv`, `subcategories.tsv`, and 5/6-column
+//!   `<lang>.tsv`: `term \t category \t subcategory \t r \t prior [\t en_anchor]`).
 //!
 //! Blank lines and lines starting with `#` are ignored.
 
@@ -18,6 +21,7 @@ use crate::tokenizer::sense::{SenseCandidate, SenseCoord};
 
 const CATEGORIES_FILE: &str = "categories.tsv";
 const SUBCATEGORIES_FILE: &str = "subcategories.tsv";
+const RAW_SUBCAT_BUCKET_SIZE: usize = 48;
 
 /// Loads a [`Lexicon`] from a directory of TSV dictionary files, pre-populating default
 /// symbols before applying directory definitions.
@@ -90,7 +94,10 @@ fn collect_language_files(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
         if fname == CATEGORIES_FILE || fname == SUBCATEGORIES_FILE {
             continue;
         }
-        if let Some(stem) = fname.strip_suffix(".tsv")
+        if let Some(stem) = fname
+            .strip_suffix(".tsv")
+            .or_else(|| fname.strip_suffix(".txt"))
+            .or_else(|| fname.strip_suffix(".json"))
             && !stem.is_empty()
         {
             lang_files.push((stem.to_lowercase(), path));
@@ -142,11 +149,27 @@ fn load_subcategories_file(lex: &mut Lexicon, path: &Path) -> Result<()> {
 }
 
 fn load_language_file(lex: &mut Lexicon, lang: &str, path: &Path) -> Result<()> {
+    if path.extension().and_then(|s| s.to_str()) == Some("json") {
+        let content = fs::read_to_string(path).map_err(|_| AxonError::new(ErrorCode::LexiconIoFailed))?;
+        let terms = parse_json_string_array(&content)?;
+        return populate_raw_dictionary_terms(lex, lang, terms);
+    }
+
     let file = File::open(path).map_err(|_| AxonError::new(ErrorCode::LexiconIoFailed))?;
+    let mut raw_terms: Vec<String> = Vec::new();
+
     for line_res in BufReader::new(file).lines() {
         let line = line_res.map_err(|_| AxonError::new(ErrorCode::LexiconIoFailed))?;
         let trimmed = line.trim();
         if trimmed.is_empty() || (trimmed.starts_with('#') && !trimmed.starts_with("#\t")) {
+            continue;
+        }
+
+        if !trimmed.contains('\t') {
+            let term = unescape_tsv_term(trimmed);
+            if !term.is_empty() {
+                raw_terms.push(term);
+            }
             continue;
         }
 
@@ -196,6 +219,52 @@ fn load_language_file(lex: &mut Lexicon, lang: &str, path: &Path) -> Result<()> 
             lex.insert_entry(lang, &term, cand, en_anchor)?;
         }
     }
+
+    if !raw_terms.is_empty() {
+        populate_raw_dictionary_terms(lex, lang, raw_terms)?;
+    }
+    Ok(())
+}
+
+/// Groups plain string-array dictionary entries inside Phase 1 itself into
+/// granular subcategories (`<= RAW_SUBCAT_BUCKET_SIZE` terms) with balanced 32-of-64
+/// bitmasks and evenly spaced fine coordinates `r`.
+pub(crate) fn populate_raw_dictionary_terms(
+    lex: &mut Lexicon,
+    lang: &str,
+    mut raw_terms: Vec<String>,
+) -> Result<()> {
+    for term in &mut raw_terms {
+        *term = term.to_lowercase();
+    }
+    raw_terms.sort();
+    raw_terms.dedup();
+    raw_terms.retain(|term| lex.lookup_exact(lang, term).is_none());
+
+    if raw_terms.is_empty() {
+        return Ok(());
+    }
+
+    let cat_id = lex.get_or_create_category("lexical")?;
+    for (bucket_idx, chunk) in raw_terms.chunks(RAW_SUBCAT_BUCKET_SIZE).enumerate() {
+        let sub_name = format!("lex_{bucket_idx:04}");
+        let mask = balanced_subcategory_mask("lexical", &sub_name);
+        let sub_id = lex.get_or_create_subcategory(cat_id, &sub_name, mask)?;
+        let denom = chunk.len() as f32 + 1.0;
+
+        for (idx, term) in chunk.iter().enumerate() {
+            let r = (idx as f32 + 1.0) / denom;
+            let coord = SenseCoord::new(cat_id, sub_id, r, mask)?;
+            let cand = SenseCandidate::new(coord, 1.0)?;
+            let anchor = if lang == "en" {
+                Some(term.as_str())
+            } else {
+                None
+            };
+            lex.insert_entry(lang, term, cand, anchor)?;
+        }
+    }
+
     Ok(())
 }
 
@@ -311,6 +380,103 @@ fn escape_tsv_term(term: &str) -> String {
         }
     }
     out
+}
+
+/// Parses a JSON array of strings (`["word1", "word2", ...]`) with zero dependencies.
+fn parse_json_string_array(raw: &str) -> Result<Vec<String>> {
+    let bytes = raw.as_bytes();
+    let n = bytes.len();
+    let mut i = skip_ws(bytes, 0);
+    if i >= n || bytes[i] != b'[' {
+        return Err(AxonError::new(ErrorCode::LexiconParseFailed));
+    }
+    i = skip_ws(bytes, i + 1);
+    let mut out = Vec::new();
+    if i < n && bytes[i] == b']' {
+        i = skip_ws(bytes, i + 1);
+        if i == n {
+            return Ok(out);
+        }
+        return Err(AxonError::new(ErrorCode::LexiconParseFailed));
+    }
+
+    loop {
+        if i >= n || bytes[i] != b'"' {
+            return Err(AxonError::new(ErrorCode::LexiconParseFailed));
+        }
+        let (s, next_i) = parse_json_string(raw, i + 1)?;
+        if !s.is_empty() {
+            out.push(s);
+        }
+        i = skip_ws(bytes, next_i);
+        if i >= n {
+            return Err(AxonError::new(ErrorCode::LexiconParseFailed));
+        }
+        match bytes[i] {
+            b',' => {
+                i = skip_ws(bytes, i + 1);
+            }
+            b']' => {
+                i = skip_ws(bytes, i + 1);
+                if i == n {
+                    return Ok(out);
+                }
+                return Err(AxonError::new(ErrorCode::LexiconParseFailed));
+            }
+            _ => return Err(AxonError::new(ErrorCode::LexiconParseFailed)),
+        }
+    }
+}
+
+#[inline]
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn parse_json_string(raw: &str, start: usize) -> Result<(String, usize)> {
+    let mut out = String::new();
+    let mut chars = raw[start..].char_indices();
+    while let Some((off, ch)) = chars.next() {
+        if ch == '"' {
+            return Ok((out, start + off + 1));
+        }
+        if ch == '\\' {
+            let Some((_, esc)) = chars.next() else {
+                return Err(AxonError::new(ErrorCode::LexiconParseFailed));
+            };
+            match esc {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000C}'),
+                'u' => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        let Some((_, h)) = chars.next() else {
+                            return Err(AxonError::new(ErrorCode::LexiconParseFailed));
+                        };
+                        hex.push(h);
+                    }
+                    let code = u32::from_str_radix(&hex, 16)
+                        .map_err(|_| AxonError::new(ErrorCode::LexiconParseFailed))?;
+                    let decoded = char::from_u32(code)
+                        .ok_or_else(|| AxonError::new(ErrorCode::LexiconParseFailed))?;
+                    out.push(decoded);
+                }
+                _ => return Err(AxonError::new(ErrorCode::LexiconParseFailed)),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Err(AxonError::new(ErrorCode::LexiconParseFailed))
 }
 
 /// Unescapes TSV-encoded terms while remaining backward-compatible with raw `\` entries.

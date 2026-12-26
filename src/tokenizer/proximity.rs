@@ -390,7 +390,7 @@ fn create_novel_subcategory(lexicon: &mut Lexicon, lang: &str, key: &str) -> Res
 
 fn deterministic_tiny_offset(text: &str) -> f32 {
     let h = fnv1a64(text);
-    ((h % 100) as f32) * 0.0005
+    (((h % 99) + 1) as f32) * 0.0005
 }
 
 fn deterministic_unit_coord(text: &str) -> f32 {
