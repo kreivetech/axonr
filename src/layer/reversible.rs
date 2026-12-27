@@ -17,7 +17,7 @@ use crate::backend::{ComputeBackend, CpuBackend};
 use crate::error::{AxonError, ErrorCode, Result};
 use crate::layer::context::read_context_with_content;
 use crate::layer::state::{LayerState, StepTrace};
-use crate::tensor::{dequantize_slice_i8, quantize_slice_i8};
+use crate::tensor::{dequantize_slice_i16, quantize_slice_i16};
 use crate::tokenizer::SenseCoord;
 
 /// Smooth, exponential-free Softsign activation `phi(u) = u / (1 + |u|)` in `(-1, 1)`.
@@ -289,10 +289,10 @@ impl ReversibleLayer {
         let (z_ctx, active_weights) =
             read_context_with_content(state, sense, x2, lambda, &mut ctx_raw)?;
 
-        let mut ctx_i8 = vec![0i8; self.half_dim];
-        quantize_slice_i8(&ctx_raw, &mut ctx_i8)?;
+        let mut ctx_i16 = vec![0i16; self.half_dim];
+        quantize_slice_i16(&ctx_raw, &mut ctx_i16)?;
         let mut ctx_hat = vec![0.0f32; self.half_dim];
-        dequantize_slice_i8(&ctx_i8, &mut ctx_hat)?;
+        dequantize_slice_i16(&ctx_i16, &mut ctx_hat)?;
 
         let (z_t, _, _) = self.eval_f_with_backend(x2, &ctx_hat, backend)?;
         let mut y = vec![0.0f32; d];
@@ -305,37 +305,37 @@ impl ReversibleLayer {
             y[self.half_dim + j] = x2[j] + g_out[j];
         }
 
-        let (slot_update, prev_g_i8, prev_slot_i8) =
+        let (slot_update, prev_g_i16, prev_slot_i16) =
             state.update(sense, &z_t, &self.rho_c, &self.rho_g)?;
 
         Ok((
             y,
             StepTrace {
-                ctx_i8,
+                ctx_i16,
                 z_ctx,
                 active_weights,
                 slot_update,
-                prev_g_i8,
-                prev_slot_i8,
+                prev_g_i16,
+                prev_slot_i16,
             },
         ))
     }
 
-    /// Reconstructs input `x_t = [x^(1) || x^(2)]` and `z_t` from output `y_t` and `ctx_i8`
+    /// Reconstructs input `x_t = [x^(1) || x^(2)]` and `z_t` from output `y_t` and `ctx_i16`
     /// on the default CPU backend.
-    pub fn reverse_token(&self, y: &[f32], ctx_i8: &[i8]) -> Result<(Vec<f32>, Vec<f32>)> {
-        self.reverse_token_with_backend(y, ctx_i8, &CpuBackend::single_thread())
+    pub fn reverse_token(&self, y: &[f32], ctx_i16: &[i16]) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.reverse_token_with_backend(y, ctx_i16, &CpuBackend::single_thread())
     }
 
     /// Reconstructs input `x_t = [x^(1) || x^(2)]` and `z_t` dispatching through `backend`.
     pub fn reverse_token_with_backend(
         &self,
         y: &[f32],
-        ctx_i8: &[i8],
+        ctx_i16: &[i16],
         backend: &dyn ComputeBackend,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         let d = self.model_dim();
-        if y.len() != d || ctx_i8.len() != self.half_dim {
+        if y.len() != d || ctx_i16.len() != self.half_dim {
             return Err(AxonError::new(ErrorCode::DimensionMismatch));
         }
 
@@ -348,7 +348,7 @@ impl ReversibleLayer {
         }
 
         let mut ctx_hat = vec![0.0f32; self.half_dim];
-        dequantize_slice_i8(ctx_i8, &mut ctx_hat)?;
+        dequantize_slice_i16(ctx_i16, &mut ctx_hat)?;
 
         let (z_t, _, _) = self.eval_f_with_backend(&x[self.half_dim..], &ctx_hat, backend)?;
         for j in 0..self.half_dim {

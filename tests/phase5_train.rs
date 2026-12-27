@@ -722,7 +722,13 @@ fn generate_multi_token(
             .expect("decode step");
         out.push_str(&dec.format_piece());
         if step + 1 < num_tokens {
-            let mut next_tok = tok.tokenize("en", &dec.term).expect("re-tokenize")[0];
+            let mut next_tok = if let Some(ch) = dec.term.chars().next().filter(|_| dec.term.chars().count() == 1)
+                && let Some(fast) = tok.fast_ascii_token(ch)
+            {
+                fast
+            } else {
+                tok.tokenize("en", &dec.term).expect("re-tokenize")[0]
+            };
             next_tok.leading_space = dec.leading_space;
             pred = model
                 .step_session(&mut session, &next_tok)
@@ -919,7 +925,7 @@ fn large_dimension_above_128_trains_and_decodes_end_to_end() {
 
     let first = trainer.train_step(&mut model, &seq).expect("step 1");
     let mut last = first;
-    for _ in 1..25 {
+    for _ in 1..60 {
         last = trainer.train_step(&mut model, &seq).expect("step");
     }
     assert!(

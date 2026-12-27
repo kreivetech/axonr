@@ -15,7 +15,9 @@ use crate::tokenizer::{ResolvedToken, SenseCoord};
 
 pub use modulation::{AffineModulation, ModulationGrads};
 pub use quant::{
-    I8_INV_SCALE, I8_SCALE, dequantize_i8, dequantize_slice_i8, quantize_i8, quantize_slice_i8,
+    I8_INV_SCALE, I8_SCALE, I16_INV_SCALE, I16_SCALE, dequantize_i8, dequantize_i16,
+    dequantize_slice_i8, dequantize_slice_i16, quantize_i8, quantize_i16, quantize_slice_i8,
+    quantize_slice_i16,
 };
 pub use synthesis::{
     chebyshev_basis, synthesize_base, synthesize_base_into, unpack_bitmask_bipolar,

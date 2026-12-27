@@ -6,7 +6,7 @@
 //! - When full, the lowest-energy slot is absorbed into `g_t` and overwritten in place.
 
 use crate::error::{AxonError, ErrorCode, Result};
-use crate::tensor::{I8_INV_SCALE, dequantize_i8, quantize_i8, quantize_slice_i8};
+use crate::tensor::{I16_INV_SCALE, dequantize_i16, quantize_i16, quantize_slice_i16};
 use crate::tokenizer::SenseCoord;
 
 /// A single static category slot inside a layer's `i8` context buffer.
@@ -18,8 +18,8 @@ pub struct CategorySlot {
     pub bitmask: u64,
     /// Recency energy `E_k` in `[0.0, 1.0]` (`0.0` denotes an empty slot).
     pub energy: f32,
-    /// Quantized category memory vector `M_t[k]` of length `d_h` in `i8`.
-    pub state: Vec<i8>,
+    /// Quantized category memory vector `M_t[k]` of length `d_h` in `i16`.
+    pub state: Vec<i16>,
     /// Sub-LSB residual error feedback for slow long-context retention (`32k-1M` tokens).
     err: Vec<f32>,
 }
@@ -30,7 +30,7 @@ impl CategorySlot {
             category: 0,
             bitmask: 0,
             energy: 0.0,
-            state: vec![0i8; half_dim],
+            state: vec![0i16; half_dim],
             err: vec![0.0f32; half_dim],
         }
     }
@@ -58,12 +58,12 @@ pub enum SlotUpdateKind {
 
 /// Compact per-step trace stored for exact layer reversal and linear reverse scan in Phase 5.
 ///
-/// Stores only quantized `i8` vectors (`ctx_i8`, `prev_g_i8`, `prev_slot_i8`) plus sparse
+/// Stores only quantized `i16` vectors (`ctx_i16`, `prev_g_i16`, `prev_slot_i16`) plus sparse
 /// routing metadata (no `f32` intermediate layer inputs `x_t` are ever saved).
 #[derive(Debug, Clone)]
 pub struct StepTrace {
-    /// Quantized convex context `Q_8(ctx_t)` of length `d_h`.
-    pub ctx_i8: Vec<i8>,
+    /// Quantized convex context `Q_16(ctx_t)` of length `d_h`.
+    pub ctx_i16: Vec<i16>,
     /// Normalization denominator `Z_ctx = 1 + sum w_{t,k}`.
     pub z_ctx: f32,
     /// Non-zero `(slot_idx, weight)` pairs that contributed to `ctx_t`.
@@ -71,9 +71,9 @@ pub struct StepTrace {
     /// Slot update branch executed at step `t`.
     pub slot_update: SlotUpdateKind,
     /// Previous quantized global state `g_{t-1}` (for exact `d_rho_g`).
-    pub prev_g_i8: Vec<i8>,
+    pub prev_g_i16: Vec<i16>,
     /// Previous quantized target slot state `M_{t-1}[k]` (for exact `d_rho_c` or eviction).
-    pub prev_slot_i8: Vec<i8>,
+    pub prev_slot_i16: Vec<i16>,
 }
 
 /// Static `O(1)` context state buffer owned by a single reversible layer.
@@ -81,13 +81,13 @@ pub struct StepTrace {
 pub struct LayerState {
     half_dim: usize,
     energy_decay: f32,
-    global: Vec<i8>,
+    global: Vec<i16>,
     global_err: Vec<f32>,
     slots: Vec<CategorySlot>,
 }
 
 impl LayerState {
-    /// Allocates a fixed-size layer state with `k_max` empty `i8` slots of width `half_dim`.
+    /// Allocates a fixed-size layer state with `k_max` empty `i16` slots of width `half_dim`.
     pub fn new(half_dim: usize, k_max: usize, energy_decay: f32) -> Result<Self> {
         if half_dim == 0 || k_max == 0 || !energy_decay.is_finite() || !(0.0..1.0).contains(&energy_decay) {
             return Err(AxonError::new(ErrorCode::InvalidLayerState));
@@ -97,7 +97,7 @@ impl LayerState {
         Ok(Self {
             half_dim,
             energy_decay,
-            global: vec![0i8; half_dim],
+            global: vec![0i16; half_dim],
             global_err: vec![0.0f32; half_dim],
             slots,
         })
@@ -126,8 +126,8 @@ impl LayerState {
         self.slots.len()
     }
 
-    /// Returns the quantized global context vector `g_t` (`i8`).
-    pub fn global(&self) -> &[i8] {
+    /// Returns the quantized global context vector `g_t` (`i16`).
+    pub fn global(&self) -> &[i16] {
         &self.global
     }
 
@@ -136,21 +136,21 @@ impl LayerState {
         &self.slots
     }
 
-    /// Returns exact vector storage footprint in bytes (`(1 + K_max) * d_h` bytes in `i8`).
+    /// Returns exact vector storage footprint in bytes (`(1 + K_max) * d_h * 2` bytes in `i16`).
     pub fn vector_bytes(&self) -> usize {
-        (1 + self.slots.len()) * self.half_dim
+        (1 + self.slots.len()) * self.half_dim * std::mem::size_of::<i16>()
     }
 
     /// Updates `g_t` and the category slot buffer in place per Section 3.5.
     ///
-    /// Returns `(slot_update_kind, prev_g_i8, prev_slot_i8)` for Phase 5 exact reverse scan.
+    /// Returns `(slot_update_kind, prev_g_i16, prev_slot_i16)` for Phase 5 exact reverse scan.
     pub fn update(
         &mut self,
         sense: &SenseCoord,
         z_t: &[f32],
         rho_c: &[f32],
         rho_g: &[f32],
-    ) -> Result<(SlotUpdateKind, Vec<i8>, Vec<i8>)> {
+    ) -> Result<(SlotUpdateKind, Vec<i16>, Vec<i16>)> {
         if z_t.len() != self.half_dim
             || rho_c.len() != self.half_dim
             || rho_g.len() != self.half_dim
@@ -167,11 +167,11 @@ impl LayerState {
         }
 
         for j in 0..self.half_dim {
-            let g_prev = dequantize_i8(self.global[j]);
+            let g_prev = dequantize_i16(self.global[j]);
             let rg = rho_g[j];
             let next = rg * g_prev + (1.0 - rg) * z_t[j] + self.global_err[j];
-            let q = quantize_i8(next.clamp(-1.0, 1.0))?;
-            self.global_err[j] = (next - dequantize_i8(q)).clamp(-I8_INV_SCALE, I8_INV_SCALE);
+            let q = quantize_i16(next.clamp(-1.0, 1.0))?;
+            self.global_err[j] = (next - dequantize_i16(q)).clamp(-I16_INV_SCALE, I16_INV_SCALE);
             self.global[j] = q;
         }
 
@@ -182,7 +182,7 @@ impl LayerState {
         }
 
         if let Some(idx) = self.find_empty_slot() {
-            let prev_slot = vec![0i8; self.half_dim];
+            let prev_slot = vec![0i16; self.half_dim];
             self.write_fresh_slot(idx, sense, z_t)?;
             return Ok((SlotUpdateKind::AllocatedEmpty { slot_idx: idx }, prev_g, prev_slot));
         }
@@ -192,10 +192,10 @@ impl LayerState {
         let prev_slot = self.slots[evict_idx].state.clone();
 
         for j in 0..self.half_dim {
-            let g_curr = dequantize_i8(self.global[j]);
-            let m_evict = dequantize_i8(prev_slot[j]);
+            let g_curr = dequantize_i16(self.global[j]);
+            let m_evict = dequantize_i16(prev_slot[j]);
             let absorbed = (g_curr + evicted_energy * m_evict).clamp(-1.0, 1.0);
-            self.global[j] = quantize_i8(absorbed)?;
+            self.global[j] = quantize_i16(absorbed)?;
         }
 
         self.write_fresh_slot(evict_idx, sense, z_t)?;
@@ -241,11 +241,11 @@ impl LayerState {
     ) -> Result<()> {
         let slot = &mut self.slots[idx];
         for j in 0..self.half_dim {
-            let m_prev = dequantize_i8(slot.state[j]);
+            let m_prev = dequantize_i16(slot.state[j]);
             let rc = rho_c[j];
             let next = rc * m_prev + (1.0 - rc) * z_t[j] + slot.err[j];
-            let q = quantize_i8(next.clamp(-1.0, 1.0))?;
-            slot.err[j] = (next - dequantize_i8(q)).clamp(-I8_INV_SCALE, I8_INV_SCALE);
+            let q = quantize_i16(next.clamp(-1.0, 1.0))?;
+            slot.err[j] = (next - dequantize_i16(q)).clamp(-I16_INV_SCALE, I16_INV_SCALE);
             slot.state[j] = q;
         }
         slot.bitmask = bitmask;
@@ -259,6 +259,6 @@ impl LayerState {
         slot.bitmask = sense.bitmask;
         slot.energy = 1.0;
         slot.err.fill(0.0);
-        quantize_slice_i8(z_t, &mut slot.state)
+        quantize_slice_i16(z_t, &mut slot.state)
     }
 }

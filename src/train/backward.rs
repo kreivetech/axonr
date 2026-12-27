@@ -6,7 +6,7 @@
 use crate::backend::{ComputeBackend, CpuBackend};
 use crate::error::{AxonError, ErrorCode, Result};
 use crate::layer::{LayerGrads, LayerStack, ReversibleLayer, SlotUpdateKind, StepTrace};
-use crate::tensor::{dequantize_i8, dequantize_slice_i8};
+use crate::tensor::{dequantize_i16, dequantize_slice_i16};
 
 /// Runs exact backward propagation through all `L` reversible layers in `stack` on CPU.
 pub fn backward_stack(
@@ -107,8 +107,8 @@ fn backward_single_layer(
             return Err(AxonError::new(ErrorCode::DimensionMismatch));
         }
 
-        let (x_t, z_t) = layer.reverse_token_with_backend(y_t, &trace.ctx_i8, backend)?;
-        dequantize_slice_i8(&trace.ctx_i8, &mut ctx_hat)?;
+        let (x_t, z_t) = layer.reverse_token_with_backend(y_t, &trace.ctx_i16, backend)?;
+        dequantize_slice_i16(&trace.ctx_i16, &mut ctx_hat)?;
 
         reverse_state_write(
             layer,
@@ -171,7 +171,7 @@ fn reverse_state_write(
                 let dm = d_slot[j];
                 let rc = layer.rho_c[j];
                 d_z_from_m[j] = (1.0 - rc) * dm;
-                let prev_m = dequantize_i8(trace.prev_slot_i8[j]);
+                let prev_m = dequantize_i16(trace.prev_slot_i16[j]);
                 grads.d_rho_c[j] += dm * (prev_m - z_t[j]);
                 d_slot[j] = rc * dm;
             }
@@ -203,7 +203,7 @@ fn reverse_state_write(
         let dg = d_g[j];
         let rg = layer.rho_g[j];
         d_z_from_g[j] = (1.0 - rg) * dg;
-        let prev_g = dequantize_i8(trace.prev_g_i8[j]);
+        let prev_g = dequantize_i16(trace.prev_g_i16[j]);
         grads.d_rho_g[j] += dg * (prev_g - z_t[j]);
         d_g[j] = rg * dg;
     }

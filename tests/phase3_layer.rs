@@ -3,7 +3,7 @@ use axonr::layer::{
     LayerGrads, LayerStack, LayerState, ReversibleLayer, SlotUpdateKind, read_context,
     slot_affinity, softsign, softsign_deriv,
 };
-use axonr::tensor::{InitialTensorEncoder, dequantize_i8};
+use axonr::tensor::{InitialTensorEncoder, dequantize_i16};
 use axonr::tokenizer::{ResolvedToken, SenseCoord};
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -64,7 +64,7 @@ fn reversible_stack_reconstructs_inputs_exactly_without_saved_activations() {
         let mut prev_layer = Vec::with_capacity(tokens.len());
         for (t, y_t) in reconstructed.iter().enumerate() {
             let (x_rec, _) = layer
-                .reverse_token(y_t, &traces[l][t].ctx_i8)
+                .reverse_token(y_t, &traces[l][t].ctx_i16)
                 .expect("reverse");
             prev_layer.push(x_rec);
         }
@@ -114,8 +114,8 @@ fn static_slot_buffer_stays_o1_and_absorbs_evicted_slot_into_global() {
     }
 
     assert_eq!(state.k_max(), k_max);
-    assert_eq!(state.vector_bytes(), (1 + k_max) * half_dim);
-    assert!(dequantize_i8(state.global()[0]) > 0.4);
+    assert_eq!(state.vector_bytes(), (1 + k_max) * half_dim * 2);
+    assert!(dequantize_i16(state.global()[0]) > 0.4);
 }
 
 #[test]

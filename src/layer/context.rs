@@ -13,7 +13,7 @@
 
 use crate::error::{AxonError, ErrorCode, Result};
 use crate::layer::state::{CategorySlot, LayerState};
-use crate::tensor::dequantize_i8;
+use crate::tensor::dequantize_i16;
 use crate::tokenizer::SenseCoord;
 
 /// Computes the sparse routing affinity `w_{t,k}` in `[0.0, 1.0]` between token `sense`
@@ -78,7 +78,7 @@ fn read_context_inner(
 
     let global = state.global();
     for j in 0..half_dim {
-        out_ctx[j] = dequantize_i8(global[j]);
+        out_ctx[j] = dequantize_i16(global[j]);
     }
 
     let mut z_ctx = 1.0f32;
@@ -91,7 +91,7 @@ fn read_context_inner(
             let w = if let Some(x2) = x2_opt {
                 let mut dot = 0.0f32;
                 for j in 0..half_dim {
-                    dot += x2[j] * dequantize_i8(slot.state[j]);
+                    dot += x2[j] * dequantize_i16(slot.state[j]);
                 }
                 let scaled = dot * inv_sqrt_d;
                 let content_gate = 0.5 + 0.5 * (scaled / (1.0 + scaled.abs()));
@@ -102,7 +102,7 @@ fn read_context_inner(
             z_ctx += w;
             active_weights.push((k, w));
             for j in 0..half_dim {
-                out_ctx[j] += w * dequantize_i8(slot.state[j]);
+                out_ctx[j] += w * dequantize_i16(slot.state[j]);
             }
         }
     }
