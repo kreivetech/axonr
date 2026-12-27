@@ -864,3 +864,57 @@ fn zero_dictionary_multi_word_math_and_code_phrases() {
     let code_ans = generate_multi_token(&mut model, &mut tok, "let sum =", 4);
     assert_eq!(code_ans, " a + b;");
 }
+
+#[test]
+fn zero_dictionary_long_eval_chat_line_learns_complete_answer() {
+    let model_cfg = ModelConfig {
+        num_layers: 4,
+        rank: 16,
+        k_max: 32,
+        ..ModelConfig::default()
+    };
+    let train_cfg = TrainConfig {
+        learning_rate: 2e-2,
+        beta2: 0.95,
+        weight_decay: 1e-4,
+        rms_clip: 1.0,
+        epsilon: 1e-6,
+        max_threads: 1,
+    };
+
+    let prompt = "User: How does the author propose to fix the problem of science alienation in our educational system? What changes does she suggest should be made to science education? Answer according to: Science education should be split into two tracks. Split K-12 science education into two tracks, for majors and nonmajors. Those who want to specialize in science could take math and complex chemistry. Nonmajors would focus on science of the everyday - things like kitchen chemistry Assistant:";
+    let expected = " The author proposes to fix the problem of science alienation in our educational system by splitting K-12 science education into two tracks, for majors and nonmajors.";
+    let full_line = format!("{prompt}{expected}");
+
+    let mut tok = HybridTokenizer::with_defaults(&model_cfg).expect("default tok");
+    let seq = tok.tokenize("en", &full_line).expect("tokenize full line");
+    let expected_tokens = tok.tokenize("en", expected.trim_start()).expect("expected tokens");
+
+    let mut model = AxonModel::new(
+        model_cfg.clone(),
+        tok.lexicon().category_count(),
+        tok.lexicon().subcategory_count(),
+        5150,
+    )
+    .expect("model");
+    let mut trainer = Trainer::new(&model_cfg, train_cfg).expect("trainer");
+
+    let first = trainer.train_step(&mut model, &seq).expect("step 1");
+    let mut last = first;
+    for step in 1..400 {
+        trainer
+            .set_learning_rate(algebraic_lr(2e-2, 2e-3, step as u64, 10, 0.01))
+            .expect("lr");
+        last = trainer.train_step(&mut model, &seq).expect("step");
+    }
+
+    assert!(
+        last.mean_loss < first.mean_loss * 0.20,
+        "expected long-line convergence: first={} last={}",
+        first.mean_loss,
+        last.mean_loss
+    );
+
+    let ans = generate_multi_token(&mut model, &mut tok, prompt, expected_tokens.len());
+    assert_eq!(ans, expected.to_lowercase());
+}
