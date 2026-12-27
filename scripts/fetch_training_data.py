@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Fetch clean, natural-punctuation English datasets directly from Hugging Face
-into data/real/ for real axonr end-to-end training:
+"""Fetch real conversational datasets from Hugging Face into data/corpus/:
 
-- Stage A (fluency): roneneldan/TinyStories (TinyStoriesV2-GPT4-valid.txt, ~22k stories)
-- Stage B (chat + reasoning): databricks/databricks-dolly-15k (full 15k) + openai/gsm8k
-- Held-out evaluation: dedicated unseen stories + unseen chat/GSM8K splits
+- Stage A: roneneldan/TinyStories (TinyStoriesV2-GPT4-valid.txt)
+- Stage B: OpenAssistant/oasst1 (en) + HuggingFaceH4/ultrachat_200k (real multi-turn chat)
+- Held-out evaluation: unseen stories + unseen real chat conversations
 """
 
 import json
 import re
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -21,25 +21,17 @@ TINYSTORIES_URL = (
     "https://huggingface.co/datasets/roneneldan/TinyStories/resolve/main/"
     "TinyStoriesV2-GPT4-valid.txt"
 )
-DOLLY_URL = (
-    "https://huggingface.co/datasets/databricks/databricks-dolly-15k/resolve/main/"
-    "databricks-dolly-15k.jsonl"
-)
-GSM8K_API = "https://datasets-server.huggingface.co/rows"
-
+HF_ROWS_API = "https://datasets-server.huggingface.co/rows"
 WS_RE = re.compile(r"[ \t]+")
-MULTI_NL_RE = re.compile(r"\n{3,}")
 
 
-def clean_natural_text(text: str, max_words: int = 160) -> str:
-    """Normalizes whitespace while strictly preserving natural punctuation attachment."""
+def normalize_text(text: str, max_words: int = 180) -> str:
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = text.replace("\u201c", '"').replace("\u201d", '"')
     text = text.replace("\u2018", "'").replace("\u2019", "'")
     text = text.replace("\u2014", " - ").replace("\u2013", "-")
     lines = [WS_RE.sub(" ", ln).strip() for ln in text.split("\n")]
-    joined = " ".join(ln for ln in lines if ln)
-    joined = WS_RE.sub(" ", joined).strip()
+    joined = WS_RE.sub(" ", " ".join(ln for ln in lines if ln)).strip()
     words = joined.split(" ")
     if len(words) > max_words:
         joined = " ".join(words[:max_words])
@@ -48,10 +40,8 @@ def clean_natural_text(text: str, max_words: int = 160) -> str:
 
 def download_if_missing(url: str, dst: Path) -> None:
     if dst.exists() and dst.stat().st_size > 0:
-        print(f"Cached: {dst.name} ({dst.stat().st_size / (1024 * 1024):.2f} MB)")
         return
     dst.parent.mkdir(parents=True, exist_ok=True)
-    print(f"Downloading {url} -> {dst.name} ...")
     req = urllib.request.Request(url, headers={"User-Agent": "axonr-data-fetch/1.0"})
     with urllib.request.urlopen(req, timeout=120) as resp, dst.open("wb") as out:
         while True:
@@ -59,104 +49,142 @@ def download_if_missing(url: str, dst: Path) -> None:
             if not chunk:
                 break
             out.write(chunk)
-    print(f"Downloaded {dst.name} ({dst.stat().st_size / (1024 * 1024):.2f} MB)")
 
 
-def fetch_gsm8k_split(split: str, max_rows: int) -> list[str]:
-    rows_out: list[str] = []
+def fetch_hf_rows(dataset: str, config: str, split: str, max_rows: int) -> list[dict]:
+    rows: list[dict] = []
     offset = 0
+    retries = 0
     while offset < max_rows:
         length = min(100, max_rows - offset)
+        ds_enc = dataset.replace("/", "%2F")
         url = (
-            f"{GSM8K_API}?dataset=openai%2Fgsm8k&config=main"
+            f"{HF_ROWS_API}?dataset={ds_enc}&config={config}"
             f"&split={split}&offset={offset}&length={length}"
         )
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "axonr-data-fetch/1.0"})
             with urllib.request.urlopen(req, timeout=30) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-        except Exception as exc:
-            print(f"  GSM8K {split} stopped at offset={offset}: {exc}")
+            retries = 0
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429 and retries < 4:
+                retries += 1
+                wait_s = 2.0 * retries
+                print(f"  {dataset} rate-limited at offset={offset}, retrying in {wait_s:.0f}s ...")
+                time.sleep(wait_s)
+                continue
+            print(f"  {dataset} {split} stopped at offset={offset}: {exc}")
             break
+        except Exception as exc:
+            print(f"  {dataset} {split} stopped at offset={offset}: {exc}")
+            break
+
         batch = data.get("rows", [])
         if not batch:
             break
         for item in batch:
-            row = item.get("row", {})
-            q = clean_natural_text(str(row.get("question", "")), max_words=80)
-            a = clean_natural_text(str(row.get("answer", "")), max_words=100)
-            # Clean GSM8K <<calc>> annotations into natural prose
-            a = re.sub(r"<<[^<>]*>>", "", a)
-            a = WS_RE.sub(" ", a).replace("####", "Answer:").strip()
-            if q and a:
-                rows_out.append(f"User: {q} Assistant: {a}")
+            rows.append(item.get("row", {}))
         offset += len(batch)
         if len(batch) < length:
             break
-        time.sleep(0.08)
-    return rows_out
+        time.sleep(0.12)
+    return rows
+
+
+def build_oasst1_conversations(rows: list[dict]) -> list[str]:
+    by_id: dict[str, dict] = {}
+    for r in rows:
+        mid = r.get("message_id")
+        if mid:
+            by_id[mid] = r
+
+    convs: list[str] = []
+    for r in rows:
+        if r.get("lang") != "en" or r.get("role") != "assistant":
+            continue
+        pid = r.get("parent_id")
+        parent = by_id.get(pid) if pid else None
+        if not parent or parent.get("lang") != "en" or parent.get("role") != "prompter":
+            continue
+        q = normalize_text(str(parent.get("text", "")), max_words=60)
+        a = normalize_text(str(r.get("text", "")), max_words=110)
+        if q and a:
+            convs.append(f"User: {q} Assistant: {a}")
+    return convs
+
+
+def build_ultrachat_conversations(rows: list[dict]) -> list[str]:
+    convs: list[str] = []
+    for r in rows:
+        msgs = r.get("messages") or []
+        parts: list[str] = []
+        for m in msgs[:4]:
+            role = m.get("role", "")
+            txt = normalize_text(str(m.get("content", "")), max_words=75)
+            if not txt:
+                continue
+            tag = "User:" if role == "user" else "Assistant:"
+            parts.append(f"{tag} {txt}")
+        if len(parts) >= 2:
+            joined = normalize_text(" ".join(parts), max_words=180)
+            if joined:
+                convs.append(joined)
+    return convs
 
 
 def main() -> None:
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     CORPUS_DIR.mkdir(parents=True, exist_ok=True)
 
-    # 1. TinyStoriesV2-GPT4-valid.txt (~22,000 clean natural stories)
+    # 1. TinyStoriesV2-GPT4-valid.txt
     ts_raw = RAW_DIR / "TinyStoriesV2-GPT4-valid.txt"
     download_if_missing(TINYSTORIES_URL, ts_raw)
     raw_stories = ts_raw.read_text(encoding="utf-8", errors="ignore").split("<|endoftext|>")
     stories: list[str] = []
     for st in raw_stories:
-        cleaned = clean_natural_text(st, max_words=160)
+        cleaned = normalize_text(st, max_words=160)
         if len(cleaned.split()) >= 20:
             stories.append(cleaned)
 
-    eval_story_count = min(400, max(100, len(stories) // 40))
-    eval_stories = stories[:eval_story_count]
-    train_stories = stories[eval_story_count:]
+    eval_stories = stories[:400]
+    train_stories = stories[400:]
 
-    # 2. databricks-dolly-15k.jsonl (full 15k clean Q&A pairs)
-    dolly_raw = RAW_DIR / "databricks-dolly-15k.jsonl"
-    download_if_missing(DOLLY_URL, dolly_raw)
-    dolly_pairs: list[str] = []
-    with dolly_raw.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            row = json.loads(line)
-            instr = clean_natural_text(str(row.get("instruction", "")), max_words=60)
-            ctx = clean_natural_text(str(row.get("context", "")), max_words=50)
-            resp = clean_natural_text(str(row.get("response", "")), max_words=100)
-            if not instr or not resp:
-                continue
-            if ctx:
-                dolly_pairs.append(f"User: {instr} Context: {ctx} Assistant: {resp}")
-            else:
-                dolly_pairs.append(f"User: {instr} Assistant: {resp}")
+    # 2. OpenAssistant/oasst1 (real human-assistant dialogues)
+    print("Fetching OpenAssistant/oasst1 ...")
+    oasst_train = build_oasst1_conversations(
+        fetch_hf_rows("OpenAssistant/oasst1", "default", "train", 6000)
+    )
+    oasst_eval = build_oasst1_conversations(
+        fetch_hf_rows("OpenAssistant/oasst1", "default", "validation", 600)
+    )
 
-    eval_dolly = dolly_pairs[:300]
-    train_dolly = dolly_pairs[300:]
+    # 3. HuggingFaceH4/ultrachat_200k (real multi-turn chat)
+    print("Fetching HuggingFaceH4/ultrachat_200k ...")
+    uc_train = build_ultrachat_conversations(
+        fetch_hf_rows("HuggingFaceH4/ultrachat_200k", "default", "train_sft", 4000)
+    )
+    uc_eval = build_ultrachat_conversations(
+        fetch_hf_rows("HuggingFaceH4/ultrachat_200k", "default", "test_sft", 400)
+    )
 
-    # 3. openai/gsm8k (natural math reasoning train + held-out test)
-    print("Fetching openai/gsm8k train (1500) + test (200) ...")
-    gsm_train = fetch_gsm8k_split("train", 1500)
-    gsm_eval = fetch_gsm8k_split("test", 200)
-
-    stage_b_train = train_dolly + gsm_train
-    stage_b_eval = eval_dolly + gsm_eval
+    stage_b_train = oasst_train + uc_train
+    stage_b_eval = oasst_eval + uc_eval
 
     (CORPUS_DIR / "stage_a_stories.txt").write_text("\n".join(train_stories) + "\n", encoding="utf-8")
     (CORPUS_DIR / "eval_stories.txt").write_text("\n".join(eval_stories) + "\n", encoding="utf-8")
     (CORPUS_DIR / "stage_b_chat.txt").write_text("\n".join(stage_b_train) + "\n", encoding="utf-8")
     (CORPUS_DIR / "eval_chat.txt").write_text("\n".join(stage_b_eval) + "\n", encoding="utf-8")
 
-    def stats(name: str, lines: list[str]) -> None:
+    print("\nConversational corpus ready in data/corpus/:")
+    for name, lines in [
+        ("stage_a_stories.txt", train_stories),
+        ("eval_stories.txt", eval_stories),
+        ("stage_b_chat.txt", stage_b_train),
+        ("eval_chat.txt", stage_b_eval),
+    ]:
         words = sum(len(l.split()) for l in lines)
         print(f"  {name}: {len(lines)} sequences, ~{words:,} words")
-
-    print("\nClean natural-punctuation datasets ready in data/corpus/:")
-    stats("stage_a_stories.txt", train_stories)
-    stats("eval_stories.txt", eval_stories)
-    stats("stage_b_chat.txt", stage_b_train)
-    stats("eval_chat.txt", stage_b_eval)
 
 
 if __name__ == "__main__":

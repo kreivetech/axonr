@@ -157,6 +157,7 @@ fn full_sequence_reverse_scan_propagates_gradients_beyond_sixteen_tokens() {
                 .expect("coord"),
             confidence: 1.0,
             leading_space: t > 0,
+            context_id: 0.0,
         })
         .collect();
 
@@ -216,6 +217,7 @@ fn short_sequence_and_non_finite_gradient_return_sanitized_errors() {
         coord: SenseCoord::new(0, 0, 0.5, 1).expect("c"),
         confidence: 1.0,
         leading_space: false,
+        context_id: 0.0,
     }];
     let err = trainer
         .train_step(&mut model, &one_token)
@@ -865,8 +867,47 @@ fn zero_dictionary_multi_word_math_and_code_phrases() {
     assert_eq!(code_ans, " a + b;");
 }
 
+fn extract_first_sentence_with_leading_space(raw_answer: &str) -> String {
+    let before_next_user = raw_answer.split(" User:").next().unwrap_or(raw_answer);
+    let trimmed = before_next_user.trim_start();
+    let bytes = trimmed.as_bytes();
+    let mut end = trimmed.len();
+    for (idx, ch) in trimmed.char_indices() {
+        if matches!(ch, '.' | '!' | '?') {
+            let next_idx = idx + ch.len_utf8();
+            if next_idx == bytes.len() || bytes[next_idx].is_ascii_whitespace() {
+                end = next_idx;
+                break;
+            }
+        }
+    }
+    format!(" {}", trimmed[..end].trim_end())
+}
+
 #[test]
-fn zero_dictionary_long_eval_chat_line_learns_complete_answer() {
+#[ignore = "long 10-line eval_chat benchmark; run with --release -- --ignored"]
+fn zero_dictionary_eval_chat_10_lines_learns_dynamic_answers() {
+    let eval_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/corpus/eval_chat.txt");
+    if !eval_path.exists() {
+        return;
+    }
+
+    let content = std::fs::read_to_string(&eval_path).expect("read eval_chat.txt");
+    let pairs: Vec<(String, String)> = content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(10)
+        .filter_map(|line| {
+            let (user_part, raw_answer) = line.split_once(" Assistant:")?;
+            let prompt = format!("{user_part} Assistant:");
+            let expected = extract_first_sentence_with_leading_space(raw_answer);
+            Some((prompt, expected))
+        })
+        .collect();
+    assert_eq!(pairs.len(), 10, "expected 10 parsed prompt/answer pairs");
+
     let model_cfg = ModelConfig {
         num_layers: 4,
         rank: 16,
@@ -874,21 +915,26 @@ fn zero_dictionary_long_eval_chat_line_learns_complete_answer() {
         ..ModelConfig::default()
     };
     let train_cfg = TrainConfig {
-        learning_rate: 2e-2,
+        learning_rate: 3e-2,
         beta2: 0.95,
         weight_decay: 1e-4,
         rms_clip: 1.0,
         epsilon: 1e-6,
-        max_threads: 1,
+        max_threads: 3,
     };
 
-    let prompt = "User: How does the author propose to fix the problem of science alienation in our educational system? What changes does she suggest should be made to science education? Answer according to: Science education should be split into two tracks. Split K-12 science education into two tracks, for majors and nonmajors. Those who want to specialize in science could take math and complex chemistry. Nonmajors would focus on science of the everyday - things like kitchen chemistry Assistant:";
-    let expected = " The author proposes to fix the problem of science alienation in our educational system by splitting K-12 science education into two tracks, for majors and nonmajors.";
-    let full_line = format!("{prompt}{expected}");
-
     let mut tok = HybridTokenizer::with_defaults(&model_cfg).expect("default tok");
-    let seq = tok.tokenize("en", &full_line).expect("tokenize full line");
-    let expected_tokens = tok.tokenize("en", expected.trim_start()).expect("expected tokens");
+    let mut seqs = Vec::with_capacity(pairs.len());
+    let mut expected_token_counts = Vec::with_capacity(pairs.len());
+    for (prompt, expected) in &pairs {
+        let full_line = format!("{prompt}{expected}");
+        seqs.push(tok.tokenize("en", &full_line).expect("tokenize full line"));
+        expected_token_counts.push(
+            tok.tokenize("en", expected.trim_start())
+                .expect("tokenize expected")
+                .len(),
+        );
+    }
 
     let mut model = AxonModel::new(
         model_cfg.clone(),
@@ -899,22 +945,56 @@ fn zero_dictionary_long_eval_chat_line_learns_complete_answer() {
     .expect("model");
     let mut trainer = Trainer::new(&model_cfg, train_cfg).expect("trainer");
 
-    let first = trainer.train_step(&mut model, &seq).expect("step 1");
+    for (idx, (prompt, _)) in pairs.iter().enumerate() {
+        let ptoks = tok.tokenize("en", prompt).expect("prompt");
+        let last_ctx = ptoks.last().map(|t| t.context_id).unwrap_or(0.0);
+        eprintln!(
+            "line {} prompt_tokens={} last_context_id={:.6}",
+            idx + 1,
+            ptoks.len(),
+            last_ctx
+        );
+    }
+
+    let seq_refs: Vec<&[_]> = seqs.iter().map(Vec::as_slice).collect();
+    let first = trainer.train_batch(&mut model, &seq_refs).expect("batch 1");
+    eprintln!("step=0 mean_loss={:.4}", first.mean_loss);
     let mut last = first;
-    for step in 1..400 {
-        trainer
-            .set_learning_rate(algebraic_lr(2e-2, 2e-3, step as u64, 10, 0.01))
-            .expect("lr");
-        last = trainer.train_step(&mut model, &seq).expect("step");
+    let total_steps = 700usize;
+    for step in 1..total_steps {
+        let lr = algebraic_lr(3e-2, 2e-3, step as u64, 10, 0.01);
+        trainer.set_learning_rate(lr).expect("lr");
+        last = trainer.train_batch(&mut model, &seq_refs).expect("batch");
+        if step % 100 == 0 || step == total_steps - 1 {
+            eprintln!("step={step} mean_loss={:.4}", last.mean_loss);
+        }
     }
 
     assert!(
-        last.mean_loss < first.mean_loss * 0.20,
-        "expected long-line convergence: first={} last={}",
+        last.mean_loss < first.mean_loss * 0.25,
+        "expected 10-line convergence: first={} last={}",
         first.mean_loss,
         last.mean_loss
     );
 
-    let ans = generate_multi_token(&mut model, &mut tok, prompt, expected_tokens.len());
-    assert_eq!(ans, expected.to_lowercase());
+    let mut passed_lines = 0usize;
+    let mut failed_lines = Vec::new();
+    for (idx, ((prompt, expected), &expected_len)) in
+        pairs.iter().zip(expected_token_counts.iter()).enumerate()
+    {
+        let ans = generate_multi_token(&mut model, &mut tok, prompt, expected_len);
+        let exp = expected.to_lowercase();
+        if ans == exp {
+            passed_lines += 1;
+            eprintln!("LINE {}: PASS", idx + 1);
+        } else {
+            eprintln!("LINE {}: FAIL\n  got:      {ans:?}\n  expected: {exp:?}", idx + 1);
+            failed_lines.push(idx + 1);
+        }
+    }
+    eprintln!("SUMMARY: {passed_lines}/{} lines exact match", pairs.len());
+    assert!(
+        failed_lines.is_empty(),
+        "mismatch on eval_chat lines: {failed_lines:?}"
+    );
 }

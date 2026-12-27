@@ -90,8 +90,11 @@ pub fn resolve_term_candidates(
     if let Some((cand_term, near)) = find_nearest_entry(lexicon, lang, &key, similarity_threshold) {
         if is_alphabetic_extension(&key, &cand_term) {
             register_extension_entries(lexicon, lang, &key, &near)?;
+            return Ok(near);
         }
-        return Ok(near);
+        if is_transposition(&key, &cand_term) {
+            return Ok(near);
+        }
     }
 
     // Compound identifiers with camelCase transitions (e.g. "userName") or internal symbols
@@ -116,6 +119,21 @@ pub fn resolve_term_candidates(
 
     let created = create_novel_subcategory(lexicon, lang, &key)?;
     Ok(vec![SenseCandidate::new(created, 1.0)?])
+}
+
+#[inline]
+fn is_transposition(a: &str, b: &str) -> bool {
+    if a == b {
+        return false;
+    }
+    let mut ca: Vec<char> = a.chars().collect();
+    let mut cb: Vec<char> = b.chars().collect();
+    if ca.len() != cb.len() {
+        return false;
+    }
+    ca.sort_unstable();
+    cb.sort_unstable();
+    ca == cb
 }
 
 #[inline]
@@ -486,11 +504,19 @@ fn emergent_term_mask(key: &str) -> u64 {
         }
     };
 
-    let key_steps = if chars.len() <= 2 { 24 } else { 8 };
-    accumulate_feature(fnv1a64(key), 5, key_steps);
+    let key_steps = if chars.len() <= 2 { 24 } else { 12 };
+    accumulate_feature(fnv1a64(key), 8, key_steps);
+    if chars.len() >= 3 {
+        let prefix3: String = chars[..3].iter().collect();
+        accumulate_feature(fnv1a64(&format!("p3:{prefix3}")), 4, 8);
+    }
+    if chars.len() >= 4 {
+        let prefix4: String = chars[..4].iter().collect();
+        accumulate_feature(fnv1a64(&format!("p4:{prefix4}")), 5, 8);
+    }
     for w in chars.windows(2) {
         let s: String = w.iter().collect();
-        accumulate_feature(fnv1a64(&s), 3, 8);
+        accumulate_feature(fnv1a64(&s), 2, 8);
     }
     for w in chars.windows(3) {
         let s: String = w.iter().collect();

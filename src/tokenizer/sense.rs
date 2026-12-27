@@ -83,6 +83,9 @@ pub struct ResolvedToken {
     /// Kept outside [`SenseCoord`] so `"water"` and `" water"` always share the exact same
     /// category, subcategory, bitmask, fine coordinate `r`, and cached `h_t`.
     pub leading_space: bool,
+    /// Causal contextual signature in `[0.0, 1.0)` computed from preceding tokens
+    /// and joint proximity to the active context window. `0.0` at sequence start or when unspecified.
+    pub context_id: f32,
 }
 
 /// Computes the hybrid CPU proximity metric `Prox(a, b)` in `[0.0, 1.0]`.

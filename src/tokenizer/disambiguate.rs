@@ -52,6 +52,7 @@ fn resolve_position(
             coord: candidates[0].coord,
             confidence: 1.0,
             leading_space: false,
+            context_id: 0.0,
         });
     }
 
@@ -103,7 +104,90 @@ fn resolve_position(
         coord: candidates[best_idx].coord,
         confidence,
         leading_space: false,
+        context_id: 0.0,
     })
+}
+
+const MAX_CONTEXT_HISTORY: usize = 64;
+
+/// Causal context tracker that anchors to the full prefix (e.g. `User:` prompt),
+/// tracks local phrasing via a fast EMA, and weights each token by its joint
+/// semantic proximity to the active context window.
+#[derive(Debug, Clone)]
+pub struct CausalContextTracker {
+    lambda: f32,
+    anchor_sum: f32,
+    anchor_count: usize,
+    fast_ema: f32,
+    history: std::collections::VecDeque<crate::tokenizer::sense::SenseCoord>,
+}
+
+impl CausalContextTracker {
+    /// Creates a new empty tracker using proximity scale separation `lambda`.
+    pub fn new(lambda: f32) -> Self {
+        Self {
+            lambda,
+            anchor_sum: 0.0,
+            anchor_count: 0,
+            fast_ema: 0.0,
+            history: std::collections::VecDeque::with_capacity(MAX_CONTEXT_HISTORY),
+        }
+    }
+
+    /// Resets accumulated context state to sequence start.
+    pub fn reset(&mut self) {
+        self.anchor_sum = 0.0;
+        self.anchor_count = 0;
+        self.fast_ema = 0.0;
+        self.history.clear();
+    }
+
+    /// Computes the causal `context_id` in `[0.0, 1.0)` for `coord` given all
+    /// preceding tokens, then updates the tracker state with `coord`.
+    pub fn step(&mut self, coord: &crate::tokenizer::sense::SenseCoord) -> f32 {
+        let sig = coord_signature(coord);
+        if self.anchor_count == 0 {
+            self.anchor_sum = sig;
+            self.anchor_count = 1;
+            self.fast_ema = sig;
+            self.history.push_back(*coord);
+            return 0.0;
+        }
+
+        let anchor_spread = (self.anchor_sum * 0.618_033_988_75).fract();
+        let mut prox_sum = 0.0f32;
+        for prev in &self.history {
+            prox_sum += proximity(coord, prev, self.lambda);
+        }
+        let joint_prox = prox_sum / (self.history.len() as f32);
+        let ctx_id = (0.65 * anchor_spread + 0.20 * self.fast_ema + 0.15 * joint_prox)
+            .clamp(0.0, 0.999_999);
+
+        self.anchor_sum += sig;
+        self.anchor_count += 1;
+        self.fast_ema = 0.80 * self.fast_ema + 0.20 * sig;
+        if self.history.len() >= MAX_CONTEXT_HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(*coord);
+
+        ctx_id
+    }
+}
+
+/// Assigns causal `context_id` values in `[0.0, 1.0)` across `tokens` in place.
+pub fn assign_causal_context(tokens: &mut [ResolvedToken], lambda: f32) {
+    let mut tracker = CausalContextTracker::new(lambda);
+    for tok in tokens.iter_mut() {
+        tok.context_id = tracker.step(&tok.coord);
+    }
+}
+
+#[inline]
+fn coord_signature(coord: &crate::tokenizer::sense::SenseCoord) -> f32 {
+    let hash_norm =
+        ((coord.bitmask.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as f32) / 16_777_216.0;
+    (0.5 * coord.coord + 0.5 * hash_norm).clamp(0.0, 0.999_999)
 }
 
 #[inline]

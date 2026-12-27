@@ -20,6 +20,7 @@ pub use disambiguate::disambiguate_sequence;
 pub use io::{load_lexicon_dir, save_lexicon_dir};
 pub use lexicon::{CategoryMeta, Lexicon, SubcategoryMeta};
 pub use proximity::{damerau_levenshtein, orthographic_similarity, resolve_term_candidates};
+pub use disambiguate::{CausalContextTracker, assign_causal_context};
 pub use sense::{ResolvedToken, SenseCandidate, SenseCoord, proximity};
 
 /// Default normalized orthographic similarity acceptance threshold (`tau`).
@@ -207,6 +208,7 @@ impl HybridTokenizer {
             output.push(tok);
         }
 
+        assign_causal_context(&mut output, self.lambda);
         Ok(output)
     }
 }
@@ -233,6 +235,7 @@ fn build_ascii_fast_cache(lexicon: &Lexicon) -> [Option<ResolvedToken>; 128] {
                 coord: senses[0].coord,
                 confidence: 1.0,
                 leading_space: false,
+                context_id: 0.0,
             });
         }
     }

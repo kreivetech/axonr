@@ -9,7 +9,7 @@ pub mod synthesis;
 
 use std::collections::HashMap;
 
-use crate::config::ModelConfig;
+use crate::config::{BITMASK_BITS, ModelConfig};
 use crate::error::{AxonError, ErrorCode, Result};
 use crate::tokenizer::{ResolvedToken, SenseCoord};
 
@@ -88,19 +88,28 @@ impl InitialTensorEncoder {
         let key = base_cache_key(&token.coord);
 
         if let Some(cached_base) = self.base_cache.get(&key) {
-            self.modulation
-                .forward_from_base(&token.coord, cached_base, &mut x)?;
+            if token.context_id > 0.0 {
+                let mut base = cached_base.clone();
+                apply_context_to_base(token.context_id, &mut base)?;
+                self.modulation
+                    .forward_from_base(&token.coord, &base, &mut x)?;
+            } else {
+                self.modulation
+                    .forward_from_base(&token.coord, cached_base, &mut x)?;
+            }
             return Ok(x);
         }
 
         let mut base = vec![0.0f32; dim];
         synthesize_base_into(&token.coord, &mut base)?;
+        if self.base_cache.len() < MAX_BASE_CACHE_ENTRIES {
+            self.base_cache.insert(key, base.clone());
+        }
+        if token.context_id > 0.0 {
+            apply_context_to_base(token.context_id, &mut base)?;
+        }
         self.modulation
             .forward_from_base(&token.coord, &base, &mut x)?;
-
-        if self.base_cache.len() < MAX_BASE_CACHE_ENTRIES {
-            self.base_cache.insert(key, base);
-        }
         Ok(x)
     }
 
@@ -143,14 +152,46 @@ impl InitialTensorEncoder {
         for (tok, dx) in tokens.iter().zip(d_xs.iter()) {
             let key = base_cache_key(&tok.coord);
             if let Some(cached_base) = self.base_cache.get(&key) {
-                grads.accumulate_token_from_base(&tok.coord, cached_base, dx)?;
+                if tok.context_id > 0.0 {
+                    base_buf.copy_from_slice(cached_base);
+                    apply_context_to_base(tok.context_id, &mut base_buf)?;
+                    grads.accumulate_token_from_base(&tok.coord, &base_buf, dx)?;
+                } else {
+                    grads.accumulate_token_from_base(&tok.coord, cached_base, dx)?;
+                }
             } else {
-                grads.accumulate_token(&tok.coord, dx, &mut base_buf)?;
+                synthesize_base_into(&tok.coord, &mut base_buf)?;
+                if tok.context_id > 0.0 {
+                    apply_context_to_base(tok.context_id, &mut base_buf)?;
+                }
+                grads.accumulate_token_from_base(&tok.coord, &base_buf, dx)?;
             }
         }
 
         Ok(grads)
     }
+}
+
+const CONTEXT_MOD_WEIGHT: f32 = 0.20;
+const CONTEXT_BUCKETS: f32 = 32.0;
+
+#[inline]
+fn apply_context_to_base(context_id: f32, base: &mut [f32]) -> Result<()> {
+    if context_id <= 0.0 || base.len() <= BITMASK_BITS {
+        return Ok(());
+    }
+    let cheb_len = base.len() - BITMASK_BITS;
+    let clamped = context_id.clamp(0.0, 0.999_999);
+    let bucket_center = ((clamped * CONTEXT_BUCKETS).floor() + 0.5) / CONTEXT_BUCKETS;
+    let mut ctx_cheb = vec![0.0f32; cheb_len];
+    let mut cat_cheb = vec![0.0f32; cheb_len];
+    chebyshev_basis(clamped, &mut ctx_cheb)?;
+    chebyshev_basis(bucket_center.clamp(0.0, 0.999_999), &mut cat_cheb)?;
+    for (i, slot) in base[BITMASK_BITS..].iter_mut().enumerate() {
+        let sig = 0.65 * cat_cheb[i] + 0.35 * ctx_cheb[i];
+        *slot = (*slot + CONTEXT_MOD_WEIGHT * sig).clamp(-1.0, 1.0);
+    }
+    Ok(())
 }
 
 #[inline]

@@ -748,3 +748,35 @@ fn emergent_macro_categories_stay_bounded_within_k_max_budget() {
     );
     assert!(tok.lexicon().subcategory_count() > tok.lexicon().category_count());
 }
+
+#[test]
+fn similar_spelling_unrelated_words_separate_subcategories_while_inflections_group() {
+    let mut tok = HybridTokenizer::with_defaults(&ModelConfig::default()).expect("default tok");
+
+    for (root, inflected) in [("apple", "apples"), ("maçã", "maçãs")] {
+        let a = tok.tokenize("en", root).expect("root")[0];
+        let b = tok.tokenize("en", inflected).expect("inflected")[0];
+        assert_eq!(
+            a.coord.subcategory, b.coord.subcategory,
+            "expected '{root}' and '{inflected}' to share subcategory"
+        );
+    }
+
+    for (w1, w2) in [
+        ("white", "write"),
+        ("would", "could"),
+        ("that", "what"),
+        ("maçã", "massa"),
+    ] {
+        let a = tok.tokenize("en", w1).expect("w1")[0];
+        let b = tok.tokenize("en", w2).expect("w2")[0];
+        assert_ne!(
+            a.coord.subcategory, b.coord.subcategory,
+            "expected '{w1}' and '{w2}' to have distinct subcategories"
+        );
+        assert_ne!(
+            a.coord.bitmask, b.coord.bitmask,
+            "expected '{w1}' and '{w2}' to have distinct bitmasks"
+        );
+    }
+}

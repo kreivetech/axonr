@@ -16,7 +16,7 @@ use crate::head::{
 };
 use crate::layer::{LayerGrads, LayerStack, LayerState};
 use crate::tensor::{InitialTensorEncoder, ModulationGrads};
-use crate::tokenizer::{Lexicon, ResolvedToken};
+use crate::tokenizer::{CausalContextTracker, Lexicon, ResolvedToken};
 
 pub use backward::{backward_stack, backward_stack_with_backend};
 pub use checkpoint::{
@@ -34,6 +34,7 @@ pub use optimizer::{FactoredMatrixState, FactoredOptimizer, VectorRmsState, alge
 pub struct GenerationSession {
     states: Vec<LayerState>,
     steps_processed: usize,
+    context_tracker: CausalContextTracker,
 }
 
 impl GenerationSession {
@@ -48,6 +49,7 @@ impl GenerationSession {
             state.reset();
         }
         self.steps_processed = 0;
+        self.context_tracker.reset();
     }
 }
 
@@ -234,6 +236,7 @@ impl AxonModel {
         Ok(GenerationSession {
             states: self.stack.new_states()?,
             steps_processed: 0,
+            context_tracker: CausalContextTracker::new(0.5),
         })
     }
 
@@ -254,10 +257,15 @@ impl AxonModel {
         token: &ResolvedToken,
         backend: &dyn ComputeBackend,
     ) -> Result<HeadPrediction> {
-        let x_t = self.encoder.encode_token(token)?;
+        let tracked_ctx = session.context_tracker.step(&token.coord);
+        let mut tok_with_ctx = *token;
+        if tok_with_ctx.context_id == 0.0 {
+            tok_with_ctx.context_id = tracked_ctx;
+        }
+        let x_t = self.encoder.encode_token(&tok_with_ctx)?;
         let y_t = self.stack.forward_token_with_states(
             &x_t,
-            &token.coord,
+            &tok_with_ctx.coord,
             &mut session.states,
             backend,
         )?;

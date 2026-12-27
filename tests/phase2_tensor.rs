@@ -99,6 +99,7 @@ fn dynamic_modulation_grows_automatically_for_new_phase1_subcategories() {
         coord: SenseCoord::new(5, 42, 0.37, 0x00FF_00FF_00FF_00FF).expect("coord"),
         confidence: 1.0,
         leading_space: false,
+        context_id: 0.0,
     };
 
     let xs = enc.encode_sequence(&[dynamic_token]).expect("encode dynamic");
@@ -134,11 +135,13 @@ fn zero_activation_backward_matches_finite_differences_and_stays_sparse() {
         coord: SenseCoord::new(1, 3, 0.31, 0xAAAA_5555_00FF_0F0F).expect("a"),
         confidence: 1.0,
         leading_space: false,
+        context_id: 0.0,
     };
     let tok_b = ResolvedToken {
         coord: SenseCoord::new(1, 5, 0.77, 0x0F0F_F0F0_1234_5678).expect("b"),
         confidence: 1.0,
         leading_space: true,
+        context_id: 0.0,
     };
     let tokens = [tok_a, tok_b];
 
