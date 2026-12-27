@@ -780,3 +780,50 @@ fn similar_spelling_unrelated_words_separate_subcategories_while_inflections_gro
         );
     }
 }
+
+#[test]
+fn short_words_numbers_single_letters_and_code_tokens_stay_distinct() {
+    let mut tok = HybridTokenizer::with_defaults(&ModelConfig::default()).expect("default tok");
+
+    let pairs = [
+        // Short 3-char roots must not swallow longer unrelated words
+        ("the", "themes"),
+        ("his", "history"),
+        ("for", "form"),
+        ("man", "manner"),
+        // Single letters
+        ("a", "i"),
+        ("x", "y"),
+        // Numbers (single-digit, length-extended, and 1-digit-apart)
+        ("1", "2"),
+        ("100", "1000"),
+        ("2024", "2025"),
+        // Code identifiers and operators
+        ("u32", "u64"),
+        ("var1", "var2"),
+        ("user_id", "user_name"),
+        ("camelCase", "snake_case"),
+        ("==", "!="),
+    ];
+
+    for (t1, t2) in pairs {
+        let seq_a = tok.tokenize("en", t1).expect("t1");
+        let seq_b = tok.tokenize("en", t2).expect("t2");
+        assert_ne!(
+            seq_a, seq_b,
+            "expected '{t1}' and '{t2}' to tokenize distinctly"
+        );
+        if seq_a.len() == 1 && seq_b.len() == 1 {
+            let a = seq_a[0];
+            let b = seq_b[0];
+            assert_ne!(
+                a.coord.subcategory, b.coord.subcategory,
+                "expected '{t1}' and '{t2}' to have distinct subcategories"
+            );
+            assert_ne!(
+                a.coord.bitmask, b.coord.bitmask,
+                "expected '{t1}' and '{t2}' to have distinct bitmasks"
+            );
+        }
+    }
+}

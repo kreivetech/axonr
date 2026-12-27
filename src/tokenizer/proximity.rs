@@ -171,7 +171,7 @@ fn lookup_with_en_fallback<'a>(
 fn is_alphabetic_extension(key: &str, root: &str) -> bool {
     key.len() > root.len()
         && key.starts_with(root)
-        && root.chars().count() >= 3
+        && root.chars().count() >= 4
         && key.chars().all(|c| c.is_alphabetic())
 }
 
@@ -251,16 +251,16 @@ fn search_lang_morphology(
     };
 
     // Language-agnostic O(3) root-prefix probe (Section 1.3 item 1):
-    // checks if `key` extends a known >= 3-char root by 1..=3 characters,
+    // checks if `key` extends a known >= 4-char root by 1..=3 characters,
     // without hardcoded per-language suffix tables.
     let chars: Vec<char> = key.chars().collect();
     let len = chars.len();
-    if len < 4 || !chars.iter().all(|ch| ch.is_alphabetic()) {
+    if len < 5 || !chars.iter().all(|ch| ch.is_alphabetic()) {
         return;
     }
 
     for drop in 1..=3usize {
-        if len <= drop || (len - drop) < 3 {
+        if len <= drop || (len - drop) < 4 {
             continue;
         }
         let prefix: String = chars[..(len - drop)].iter().collect();
@@ -436,8 +436,11 @@ fn create_novel_subcategory(lexicon: &mut Lexicon, lang: &str, key: &str) -> Res
     let r = deterministic_unit_coord(key);
     let at_cat_cap = lexicon.category_count() >= MAX_EMERGENT_CATEGORIES;
 
+    let is_single_char = key.chars().count() == 1;
     let (cat, sub_id, final_mask) = match closest {
-        Some((sub_id, cat_id, sub_mask, jaccard)) if jaccard >= SUBCATEGORY_JOIN_JACCARD => {
+        Some((sub_id, cat_id, sub_mask, jaccard))
+            if !is_single_char && jaccard >= SUBCATEGORY_JOIN_JACCARD =>
+        {
             (cat_id, sub_id, sub_mask)
         }
         Some((_, cat_id, sub_mask, jaccard))
@@ -504,7 +507,7 @@ fn emergent_term_mask(key: &str) -> u64 {
         }
     };
 
-    let key_steps = if chars.len() <= 2 { 24 } else { 12 };
+    let key_steps = if chars.len() <= 3 { 20 } else { 12 };
     accumulate_feature(fnv1a64(key), 8, key_steps);
     if chars.len() >= 3 {
         let prefix3: String = chars[..3].iter().collect();

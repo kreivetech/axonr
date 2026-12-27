@@ -909,8 +909,9 @@ fn zero_dictionary_eval_chat_10_lines_learns_dynamic_answers() {
     assert_eq!(pairs.len(), 10, "expected 10 parsed prompt/answer pairs");
 
     let model_cfg = ModelConfig {
+        chebyshev_order: 64,
         num_layers: 4,
-        rank: 16,
+        rank: 24,
         k_max: 32,
         ..ModelConfig::default()
     };
@@ -960,9 +961,9 @@ fn zero_dictionary_eval_chat_10_lines_learns_dynamic_answers() {
     let first = trainer.train_batch(&mut model, &seq_refs).expect("batch 1");
     eprintln!("step=0 mean_loss={:.4}", first.mean_loss);
     let mut last = first;
-    let total_steps = 700usize;
+    let total_steps = 1200usize;
     for step in 1..total_steps {
-        let lr = algebraic_lr(3e-2, 2e-3, step as u64, 10, 0.01);
+        let lr = algebraic_lr(3e-2, 1e-3, step as u64, 10, 0.01);
         trainer.set_learning_rate(lr).expect("lr");
         last = trainer.train_batch(&mut model, &seq_refs).expect("batch");
         if step % 100 == 0 || step == total_steps - 1 {
