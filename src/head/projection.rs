@@ -28,6 +28,10 @@ pub struct HeadPrediction {
 /// Gradient accumulator matching all trainable parameters of [`CrossHead`].
 #[derive(Debug, Clone)]
 pub struct HeadGrads {
+    /// Gradient for 2-layer hidden mixing matrix `W_mix` (`d x d`, row-major).
+    pub d_w_mix: Vec<f32>,
+    /// Gradient for 2-layer hidden mixing bias `b_mix` (`d`).
+    pub d_b_mix: Vec<f32>,
     /// Gradient for `W_bit` (`64 x d`, row-major).
     pub d_w_bit: Vec<f32>,
     /// Gradient for `d_bit` (`64`).
@@ -46,6 +50,8 @@ impl HeadGrads {
     /// Allocates zero-initialized gradients for hidden dimension `dim`.
     pub fn zeros(dim: usize) -> Self {
         Self {
+            d_w_mix: vec![0.0; dim * dim],
+            d_b_mix: vec![0.0; dim],
             d_w_bit: vec![0.0; BITMASK_BITS * dim],
             d_d_bit: [0.0; BITMASK_BITS],
             d_w_r: vec![0.0; dim],
@@ -57,6 +63,8 @@ impl HeadGrads {
 
     /// Resets all accumulated gradients to zero without reallocating.
     pub fn zero_out(&mut self) {
+        self.d_w_mix.fill(0.0);
+        self.d_b_mix.fill(0.0);
         self.d_w_bit.fill(0.0);
         self.d_d_bit.fill(0.0);
         self.d_w_r.fill(0.0);
@@ -66,10 +74,15 @@ impl HeadGrads {
     }
 }
 
-/// Compact 66-D linear cross projection mapping `y_t in R^d` to `(p_bit, p_r, p_space)`.
+/// Compact 2-layer non-linear 66-D cross projection (`h = y + softsign(W_mix y + b_mix)`)
+/// mapping `y_t in R^d` to `(p_bit, p_r, p_space)`.
 #[derive(Debug, Clone)]
 pub struct CrossHead {
     dim: usize,
+    /// 2-layer residual mixing matrix `W_mix` stored row-major (`dim x dim`).
+    pub w_mix: Vec<f32>,
+    /// 2-layer residual mixing bias `b_mix` (`dim`).
+    pub b_mix: Vec<f32>,
     /// `W_bit` stored row-major (`64 x dim`).
     pub w_bit: Vec<f32>,
     /// Bitmask bias vector `d_bit` (`64`).
@@ -85,7 +98,7 @@ pub struct CrossHead {
 }
 
 impl CrossHead {
-    /// Constructs a deterministically initialized 66-D `CrossHead` for hidden width `dim`.
+    /// Constructs a deterministically initialized 2-layer 66-D `CrossHead` for hidden width `dim`.
     pub fn new(dim: usize, seed: u64) -> Result<Self> {
         if dim <= BITMASK_BITS {
             return Err(AxonError::new(ErrorCode::InvalidModelDimension));
@@ -93,6 +106,9 @@ impl CrossHead {
 
         let mut rng = SplitMix64::new(seed);
         let scale = 0.5 / (dim as f32).sqrt();
+        let w_mix = (0..dim * dim)
+            .map(|_| rng.next_signed() * (0.25 / (dim as f32).sqrt()))
+            .collect();
         let w_bit = (0..BITMASK_BITS * dim)
             .map(|_| rng.next_signed() * scale)
             .collect();
@@ -101,6 +117,8 @@ impl CrossHead {
 
         Ok(Self {
             dim,
+            w_mix,
+            b_mix: vec![0.0; dim],
             w_bit,
             d_bit: [0.0; BITMASK_BITS],
             w_r,
@@ -115,9 +133,26 @@ impl CrossHead {
         self.dim
     }
 
-    /// Returns total number of scalar trainable parameters (`66 * d + 66`).
+    /// Returns total number of scalar trainable parameters.
     pub const fn param_count(&self) -> usize {
-        (BITMASK_BITS + 2) * self.dim + BITMASK_BITS + 2
+        self.dim * self.dim + self.dim + (BITMASK_BITS + 2) * self.dim + BITMASK_BITS + 2
+    }
+
+    #[inline]
+    fn compute_hidden(
+        &self,
+        y: &[f32],
+        backend: &dyn ComputeBackend,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let mut pre = vec![0.0f32; self.dim];
+        backend.matvec(&self.w_mix, self.dim, self.dim, y, &mut pre)?;
+        let mut h = vec![0.0f32; self.dim];
+        for j in 0..self.dim {
+            let p = pre[j] + self.b_mix[j];
+            pre[j] = p;
+            h[j] = y[j] + p / (1.0 + p.abs());
+        }
+        Ok((pre, h))
     }
 
     /// Projects `y_t` (`d`) into the 66-D prediction `(p_bit, p_r, p_space)` on CPU.
@@ -125,7 +160,7 @@ impl CrossHead {
         self.forward_with_backend(y, &CpuBackend::single_thread())
     }
 
-    /// Projects `y_t` (`d`) into `(p_bit, p_r, p_space)` dispatching `W_bit * y_t` through `backend`.
+    /// Projects `y_t` (`d`) into `(p_bit, p_r, p_space)` dispatching matrix ops through `backend`.
     pub fn forward_with_backend(
         &self,
         y: &[f32],
@@ -135,8 +170,9 @@ impl CrossHead {
             return Err(AxonError::new(ErrorCode::DimensionMismatch));
         }
 
+        let (_, h) = self.compute_hidden(y, backend)?;
         let mut bit_logits = [0.0f32; BITMASK_BITS];
-        backend.matvec(&self.w_bit, BITMASK_BITS, self.dim, y, &mut bit_logits)?;
+        backend.matvec(&self.w_bit, BITMASK_BITS, self.dim, &h, &mut bit_logits)?;
         for i in 0..BITMASK_BITS {
             bit_logits[i] += self.d_bit[i];
         }
@@ -144,9 +180,9 @@ impl CrossHead {
         let mut r_pred = self.d_r;
         let mut space_logit = self.d_space;
         for j in 0..self.dim {
-            let yj = y[j];
-            r_pred += self.w_r[j] * yj;
-            space_logit += self.w_space[j] * yj;
+            let hj = h[j];
+            r_pred += self.w_r[j] * hj;
+            space_logit += self.w_space[j] * hj;
         }
 
         Ok(HeadPrediction {
@@ -201,35 +237,53 @@ impl CrossHead {
         if y.len() != self.dim
             || grads.d_w_r.len() != self.dim
             || grads.d_w_space.len() != self.dim
+            || grads.d_w_mix.len() != self.dim * self.dim
+            || grads.d_b_mix.len() != self.dim
         {
             return Err(AxonError::new(ErrorCode::DimensionMismatch));
         }
+
+        let (pre, h) = self.compute_hidden(y, backend)?;
 
         for i in 0..BITMASK_BITS {
             grads.d_d_bit[i] += d_p_bit[i];
         }
 
-        backend.accumulate_outer(&mut grads.d_w_bit, d_p_bit, y)?;
-        let mut dy = vec![0.0f32; self.dim];
-        backend.matvec_transpose(&self.w_bit, BITMASK_BITS, self.dim, d_p_bit, &mut dy)?;
+        backend.accumulate_outer(&mut grads.d_w_bit, d_p_bit, &h)?;
+        let mut dh = vec![0.0f32; self.dim];
+        backend.matvec_transpose(&self.w_bit, BITMASK_BITS, self.dim, d_p_bit, &mut dh)?;
 
         grads.d_d_r += d_p_r;
         if d_p_r != 0.0 {
             for j in 0..self.dim {
-                grads.d_w_r[j] += d_p_r * y[j];
-                dy[j] += self.w_r[j] * d_p_r;
+                grads.d_w_r[j] += d_p_r * h[j];
+                dh[j] += self.w_r[j] * d_p_r;
             }
         }
 
         grads.d_d_space += d_p_space;
         if d_p_space != 0.0 {
             for j in 0..self.dim {
-                grads.d_w_space[j] += d_p_space * y[j];
-                dy[j] += self.w_space[j] * d_p_space;
+                grads.d_w_space[j] += d_p_space * h[j];
+                dh[j] += self.w_space[j] * d_p_space;
             }
         }
 
-        Ok(dy)
+        let mut d_pre = vec![0.0f32; self.dim];
+        for j in 0..self.dim {
+            let denom = 1.0 + pre[j].abs();
+            let dp = dh[j] / (denom * denom);
+            d_pre[j] = dp;
+            grads.d_b_mix[j] += dp;
+        }
+        backend.accumulate_outer(&mut grads.d_w_mix, &d_pre, y)?;
+        let mut dy_mix = vec![0.0f32; self.dim];
+        backend.matvec_transpose(&self.w_mix, self.dim, self.dim, &d_pre, &mut dy_mix)?;
+        for j in 0..self.dim {
+            dh[j] += dy_mix[j];
+        }
+
+        Ok(dh)
     }
 }
 

@@ -106,19 +106,25 @@ impl FactoredMatrixState {
     }
 }
 
-/// Per-coordinate RMS second-moment state for 1D parameter vectors.
+const MOMENTUM_BETA1: f32 = 0.9;
+
+/// Per-coordinate 1st-moment momentum and RMS second-moment state for 1D parameter vectors.
 #[derive(Debug, Clone)]
 pub struct VectorRmsState {
+    m: Vec<f32>,
     v: Vec<f32>,
 }
 
 impl VectorRmsState {
-    /// Creates a zero-initialized 1D RMS state of length `len`.
+    /// Creates a zero-initialized 1D adaptive momentum + RMS state of length `len`.
     pub fn new(len: usize) -> Self {
-        Self { v: vec![0.0; len] }
+        Self {
+            m: vec![0.0; len],
+            v: vec![0.0; len],
+        }
     }
 
-    /// Applies one adaptive RMS update with decoupled weight decay.
+    /// Applies one adaptive momentum + RMS update with decoupled weight decay.
     pub fn step(
         &mut self,
         weights: &mut [f32],
@@ -133,13 +139,16 @@ impl VectorRmsState {
             return Err(AxonError::new(ErrorCode::NonFiniteGradient));
         }
 
+        let b1 = MOMENTUM_BETA1;
+        let one_minus_b1 = 1.0 - b1;
         let b2 = cfg.beta2;
         let one_minus_b2 = 1.0 - b2;
 
         for j in 0..weights.len() {
             let g = grad[j];
+            self.m[j] = b1 * self.m[j] + one_minus_b1 * g;
             self.v[j] = b2 * self.v[j] + one_minus_b2 * g * g;
-            let scaled = g / (self.v[j].sqrt() + cfg.epsilon);
+            let scaled = self.m[j] / (self.v[j].sqrt() + cfg.epsilon);
             let upd = scaled + cfg.weight_decay * weights[j];
             let mut next = weights[j] - cfg.learning_rate * upd;
             if let Some((lo, hi)) = clamp_bounds {
@@ -194,15 +203,17 @@ impl LayerOptimState {
         self.w_ctx.step(&mut layer.w_ctx, &grads.d_wctx, cfg, None)?;
         self.w_g.step(&mut layer.w_g, &grads.d_wg, cfg, None)?;
         self.rho_c
-            .step(&mut layer.rho_c, &grads.d_rho_c, cfg, Some((0.05, 0.99)))?;
+            .step(&mut layer.rho_c, &grads.d_rho_c, cfg, Some((0.05, 0.99995)))?;
         self.rho_g
-            .step(&mut layer.rho_g, &grads.d_rho_g, cfg, Some((0.05, 0.99)))?;
+            .step(&mut layer.rho_g, &grads.d_rho_g, cfg, Some((0.05, 0.99995)))?;
         Ok(())
     }
 }
 
 #[derive(Debug, Clone)]
 struct HeadOptimState {
+    w_mix: FactoredMatrixState,
+    b_mix: VectorRmsState,
     w_bit: FactoredMatrixState,
     d_bit: VectorRmsState,
     w_r: VectorRmsState,
@@ -214,6 +225,8 @@ struct HeadOptimState {
 impl HeadOptimState {
     fn new(dim: usize) -> Result<Self> {
         Ok(Self {
+            w_mix: FactoredMatrixState::new(dim, dim)?,
+            b_mix: VectorRmsState::new(dim),
             w_bit: FactoredMatrixState::new(BITMASK_BITS, dim)?,
             d_bit: VectorRmsState::new(BITMASK_BITS),
             w_r: VectorRmsState::new(dim),
@@ -224,6 +237,9 @@ impl HeadOptimState {
     }
 
     fn step(&mut self, head: &mut CrossHead, grads: &HeadGrads, cfg: &TrainConfig) -> Result<()> {
+        self.w_mix.step(&mut head.w_mix, &grads.d_w_mix, cfg)?;
+        self.b_mix
+            .step(&mut head.b_mix, &grads.d_b_mix, cfg, None)?;
         self.w_bit.step(&mut head.w_bit, &grads.d_w_bit, cfg)?;
         self.d_bit.step(&mut head.d_bit, &grads.d_d_bit, cfg, None)?;
         self.w_r.step(&mut head.w_r, &grads.d_w_r, cfg, None)?;

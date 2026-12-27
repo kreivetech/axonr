@@ -15,7 +15,7 @@
 
 use crate::backend::{ComputeBackend, CpuBackend};
 use crate::error::{AxonError, ErrorCode, Result};
-use crate::layer::context::read_context;
+use crate::layer::context::read_context_with_content;
 use crate::layer::state::{LayerState, StepTrace};
 use crate::tensor::{dequantize_slice_i8, quantize_slice_i8};
 use crate::tokenizer::SenseCoord;
@@ -286,7 +286,8 @@ impl ReversibleLayer {
 
         let (x1, x2) = x.split_at(self.half_dim);
         let mut ctx_raw = vec![0.0f32; self.half_dim];
-        let (z_ctx, active_weights) = read_context(state, sense, lambda, &mut ctx_raw)?;
+        let (z_ctx, active_weights) =
+            read_context_with_content(state, sense, x2, lambda, &mut ctx_raw)?;
 
         let mut ctx_i8 = vec![0i8; self.half_dim];
         quantize_slice_i8(&ctx_raw, &mut ctx_i8)?;

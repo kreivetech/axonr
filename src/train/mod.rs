@@ -481,6 +481,12 @@ impl Trainer {
 }
 
 fn scale_head_grads(grads: &mut HeadGrads, scale: f32) {
+    for v in &mut grads.d_w_mix {
+        *v *= scale;
+    }
+    for v in &mut grads.d_b_mix {
+        *v *= scale;
+    }
     for v in &mut grads.d_w_bit {
         *v *= scale;
     }

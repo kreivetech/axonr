@@ -37,13 +37,37 @@ pub fn slot_affinity(sense: &SenseCoord, slot: &CategorySlot, lambda: f32) -> f3
     lambda * (inter.count_ones() as f32 / union.count_ones() as f32)
 }
 
-/// Reads the normalized convex context vector `ctx_t` into `out_ctx` (length `d_h`).
-///
-/// Returns `(z_ctx, active_weights)` where `active_weights` contains only slots with
-/// strictly positive affinity `w_{t,k} > 0.0`.
+/// Reads the normalized convex context vector `ctx_t` into `out_ctx` (length `d_h`),
+/// routing slots solely by category/bitmask `slot_affinity`.
 pub fn read_context(
     state: &LayerState,
     sense: &SenseCoord,
+    lambda: f32,
+    out_ctx: &mut [f32],
+) -> Result<(f32, Vec<(usize, f32)>)> {
+    read_context_inner(state, sense, None, lambda, out_ctx)
+}
+
+/// Reads the normalized convex context vector `ctx_t` into `out_ctx` (length `d_h`),
+/// combining 1-cycle `AND + POPCNT` category affinity with content-based slot gating
+/// between `x2` (the layer's current representation) and `M_hat[k]`.
+pub fn read_context_with_content(
+    state: &LayerState,
+    sense: &SenseCoord,
+    x2: &[f32],
+    lambda: f32,
+    out_ctx: &mut [f32],
+) -> Result<(f32, Vec<(usize, f32)>)> {
+    if x2.len() != state.half_dim() {
+        return Err(AxonError::new(ErrorCode::DimensionMismatch));
+    }
+    read_context_inner(state, sense, Some(x2), lambda, out_ctx)
+}
+
+fn read_context_inner(
+    state: &LayerState,
+    sense: &SenseCoord,
+    x2_opt: Option<&[f32]>,
     lambda: f32,
     out_ctx: &mut [f32],
 ) -> Result<(f32, Vec<(usize, f32)>)> {
@@ -59,10 +83,22 @@ pub fn read_context(
 
     let mut z_ctx = 1.0f32;
     let mut active_weights = Vec::new();
+    let inv_sqrt_d = 1.0 / (half_dim as f32).sqrt();
 
     for (k, slot) in state.slots().iter().enumerate() {
-        let w = slot_affinity(sense, slot, lambda);
-        if w > 0.0 {
+        let base_w = slot_affinity(sense, slot, lambda);
+        if base_w > 0.0 {
+            let w = if let Some(x2) = x2_opt {
+                let mut dot = 0.0f32;
+                for j in 0..half_dim {
+                    dot += x2[j] * dequantize_i8(slot.state[j]);
+                }
+                let scaled = dot * inv_sqrt_d;
+                let content_gate = 0.5 + 0.5 * (scaled / (1.0 + scaled.abs()));
+                base_w * content_gate
+            } else {
+                base_w
+            };
             z_ctx += w;
             active_weights.push((k, w));
             for j in 0..half_dim {
