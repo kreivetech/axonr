@@ -885,6 +885,60 @@ fn extract_first_sentence_with_leading_space(raw_answer: &str) -> String {
 }
 
 #[test]
+fn large_dimension_above_128_trains_and_decodes_end_to_end() {
+    let model_cfg = ModelConfig {
+        chebyshev_order: 192, // d = 64 + 192 = 256 (> 128)
+        num_layers: 2,
+        rank: 16,
+        k_max: 32,
+        ..ModelConfig::default()
+    };
+    assert_eq!(model_cfg.model_dim(), 256);
+
+    let train_cfg = TrainConfig {
+        learning_rate: 2e-2,
+        beta2: 0.95,
+        weight_decay: 1e-4,
+        rms_clip: 1.0,
+        epsilon: 1e-6,
+        max_threads: 2,
+    };
+
+    let mut tok = HybridTokenizer::with_defaults(&model_cfg).expect("default tok");
+    let seq = tok
+        .tokenize("en", "User: What is the sky color? Assistant: blue")
+        .expect("tokenize d=256");
+    let mut model = AxonModel::new(
+        model_cfg.clone(),
+        tok.lexicon().category_count(),
+        tok.lexicon().subcategory_count(),
+        256,
+    )
+    .expect("model d=256");
+    let mut trainer = Trainer::new(&model_cfg, train_cfg).expect("trainer d=256");
+
+    let first = trainer.train_step(&mut model, &seq).expect("step 1");
+    let mut last = first;
+    for _ in 1..25 {
+        last = trainer.train_step(&mut model, &seq).expect("step");
+    }
+    assert!(
+        last.mean_loss < first.mean_loss * 0.5,
+        "expected d=256 loss drop: first={} last={}",
+        first.mean_loss,
+        last.mean_loss
+    );
+
+    let prompt = tok
+        .tokenize("en", "User: What is the sky color? Assistant:")
+        .expect("prompt d=256");
+    let pred = model
+        .decode_next(&prompt, tok.lexicon(), "en")
+        .expect("decode d=256");
+    assert_eq!(pred.term, "blue");
+}
+
+#[test]
 #[ignore = "long 10-line eval_chat benchmark; run with --release -- --ignored"]
 fn zero_dictionary_eval_chat_10_lines_learns_dynamic_answers() {
     let eval_path =
@@ -910,8 +964,8 @@ fn zero_dictionary_eval_chat_10_lines_learns_dynamic_answers() {
 
     let model_cfg = ModelConfig {
         chebyshev_order: 64,
-        num_layers: 4,
-        rank: 24,
+        num_layers: 6,
+        rank: 32,
         k_max: 32,
         ..ModelConfig::default()
     };

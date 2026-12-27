@@ -180,15 +180,32 @@ fn apply_context_to_base(context_id: f32, base: &mut [f32]) -> Result<()> {
     if context_id <= 0.0 || base.len() <= BITMASK_BITS {
         return Ok(());
     }
-    let cheb_len = base.len() - BITMASK_BITS;
     let clamped = context_id.clamp(0.0, 0.999_999);
-    let bucket_center = ((clamped * CONTEXT_BUCKETS).floor() + 0.5) / CONTEXT_BUCKETS;
-    let mut ctx_cheb = vec![0.0f32; cheb_len];
-    let mut cat_cheb = vec![0.0f32; cheb_len];
-    chebyshev_basis(clamped, &mut ctx_cheb)?;
-    chebyshev_basis(bucket_center.clamp(0.0, 0.999_999), &mut cat_cheb)?;
+    let bucket_center = (((clamped * CONTEXT_BUCKETS).floor() + 0.5) / CONTEXT_BUCKETS).clamp(0.0, 0.999_999);
+
+    let z_ctx = 2.0 * clamped - 1.0;
+    let two_z_ctx = 2.0 * z_ctx;
+    let mut ctx_p2 = 1.0f32;
+    let mut ctx_p1 = z_ctx;
+
+    let z_cat = 2.0 * bucket_center - 1.0;
+    let two_z_cat = 2.0 * z_cat;
+    let mut cat_p2 = 1.0f32;
+    let mut cat_p1 = z_cat;
+
     for (i, slot) in base[BITMASK_BITS..].iter_mut().enumerate() {
-        let sig = 0.65 * cat_cheb[i] + 0.35 * ctx_cheb[i];
+        let (ctx_val, cat_val) = if i == 0 {
+            (ctx_p1, cat_p1)
+        } else {
+            let c = (two_z_ctx * ctx_p1 - ctx_p2).clamp(-1.0, 1.0);
+            ctx_p2 = ctx_p1;
+            ctx_p1 = c;
+            let b = (two_z_cat * cat_p1 - cat_p2).clamp(-1.0, 1.0);
+            cat_p2 = cat_p1;
+            cat_p1 = b;
+            (c, b)
+        };
+        let sig = 0.65 * cat_val + 0.35 * ctx_val;
         *slot = (*slot + CONTEXT_MOD_WEIGHT * sig).clamp(-1.0, 1.0);
     }
     Ok(())
