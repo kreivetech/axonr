@@ -693,3 +693,174 @@ fn zero_dictionary_code_training_learns_programming_completions() {
         );
     }
 }
+
+fn generate_multi_token(
+    model: &mut AxonModel,
+    tok: &mut HybridTokenizer,
+    prompt: &str,
+    num_tokens: usize,
+) -> String {
+    let prompt_tokens = tok.tokenize("en", prompt).expect("tokenize prompt");
+    let mut session = model.start_session().expect("session");
+    let mut pred = model
+        .feed_prompt_session(&mut session, &prompt_tokens)
+        .expect("feed prompt");
+    let opts = axonr::head::DecodeOptions {
+        lambda: model.config().lambda,
+        candidate_subcategories: 8,
+        repetition_penalty: 0.0,
+        repetition_window: 8,
+    };
+
+    let mut out = String::new();
+    for step in 0..num_tokens {
+        let dec = model
+            .head()
+            .decode_with_options(&pred, tok.lexicon(), "en", &[], &opts)
+            .expect("decode step");
+        out.push_str(&dec.format_piece());
+        if step + 1 < num_tokens {
+            let mut next_tok = tok.tokenize("en", &dec.term).expect("re-tokenize")[0];
+            next_tok.leading_space = dec.leading_space;
+            pred = model
+                .step_session(&mut session, &next_tok)
+                .expect("step session");
+        }
+    }
+    out
+}
+
+#[test]
+fn zero_dictionary_full_sentence_generation_learns_complete_answers() {
+    let model_cfg = ModelConfig {
+        num_layers: 4,
+        rank: 16,
+        k_max: 32,
+        ..ModelConfig::default()
+    };
+    let train_cfg = TrainConfig {
+        learning_rate: 2e-2,
+        beta2: 0.95,
+        weight_decay: 1e-4,
+        rms_clip: 1.0,
+        epsilon: 1e-6,
+        max_threads: 1,
+    };
+
+    let mut tok = HybridTokenizer::with_defaults(&model_cfg).expect("default tok");
+    let corpus = [
+        "User: Where is the cat? Assistant: The cat is on the mat.",
+        "User: What color is the sky? Assistant: The sky is blue.",
+    ];
+    let seqs: Vec<_> = corpus
+        .iter()
+        .map(|s| tok.tokenize("en", s).expect("tokenize sentence"))
+        .collect();
+    let batch_refs: Vec<&[_]> = seqs.iter().map(Vec::as_slice).collect();
+
+    let mut model = AxonModel::new(
+        model_cfg.clone(),
+        tok.lexicon().category_count(),
+        tok.lexicon().subcategory_count(),
+        31337,
+    )
+    .expect("model");
+    let mut trainer = Trainer::new(&model_cfg, train_cfg).expect("trainer");
+
+    let first = trainer.train_batch(&mut model, &batch_refs).expect("step 1");
+    let mut last = first;
+    for step in 1..450 {
+        trainer
+            .set_learning_rate(algebraic_lr(2e-2, 2e-3, step as u64, 10, 0.01))
+            .expect("set lr");
+        last = trainer.train_batch(&mut model, &batch_refs).expect("step");
+    }
+
+    assert!(
+        last.mean_loss < first.mean_loss * 0.20,
+        "expected full-sentence convergence: first={} last={}",
+        first.mean_loss,
+        last.mean_loss
+    );
+
+    let cat_ans = generate_multi_token(
+        &mut model,
+        &mut tok,
+        "User: Where is the cat? Assistant:",
+        7,
+    );
+    assert_eq!(cat_ans, " the cat is on the mat.");
+
+    let sky_ans = generate_multi_token(
+        &mut model,
+        &mut tok,
+        "User: What color is the sky? Assistant:",
+        5,
+    );
+    assert_eq!(sky_ans, " the sky is blue.");
+}
+
+#[test]
+fn zero_dictionary_multi_word_math_and_code_phrases() {
+    let model_cfg = ModelConfig {
+        num_layers: 4,
+        rank: 16,
+        k_max: 32,
+        ..ModelConfig::default()
+    };
+    let train_cfg = TrainConfig {
+        learning_rate: 2e-2,
+        beta2: 0.95,
+        weight_decay: 1e-4,
+        rms_clip: 1.0,
+        epsilon: 1e-6,
+        max_threads: 1,
+    };
+
+    let mut tok = HybridTokenizer::with_defaults(&model_cfg).expect("default tok");
+    let corpus = [
+        "User: What is 2 + 3? Assistant: It equals 5.",
+        "let sum = a + b;",
+    ];
+    let seqs: Vec<_> = corpus
+        .iter()
+        .map(|s| tok.tokenize("en", s).expect("tokenize phrase"))
+        .collect();
+    let batch_refs: Vec<&[_]> = seqs.iter().map(Vec::as_slice).collect();
+
+    let mut model = AxonModel::new(
+        model_cfg.clone(),
+        tok.lexicon().category_count(),
+        tok.lexicon().subcategory_count(),
+        42424,
+    )
+    .expect("model");
+    let mut trainer = Trainer::new(&model_cfg, train_cfg).expect("trainer");
+
+    let first = trainer.train_batch(&mut model, &batch_refs).expect("step 1");
+    let mut last = first;
+    for step in 1..450 {
+        trainer
+            .set_learning_rate(algebraic_lr(2e-2, 2e-3, step as u64, 10, 0.01))
+            .expect("set lr");
+        last = trainer.train_batch(&mut model, &batch_refs).expect("step");
+    }
+
+    assert!(
+        last.mean_loss < first.mean_loss * 0.20,
+        "expected multi-word convergence: first={} last={}",
+        first.mean_loss,
+        last.mean_loss
+    );
+
+    let math_ans = generate_multi_token(
+        &mut model,
+        &mut tok,
+        "User: What is 2 + 3? Assistant:",
+        4,
+    );
+    assert_eq!(math_ans, " it equals 5.");
+
+    let code_ans = generate_multi_token(&mut model, &mut tok, "let sum =", 4);
+    assert_eq!(code_ans, " a + b;");
+}
