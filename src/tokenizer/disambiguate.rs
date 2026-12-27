@@ -118,7 +118,6 @@ pub struct CausalContextTracker {
     lambda: f32,
     anchor_phase: f64,
     anchor_count: usize,
-    prev_sig: f32,
     fast_ema: f32,
     history: std::collections::VecDeque<crate::tokenizer::sense::SenseCoord>,
 }
@@ -130,7 +129,6 @@ impl CausalContextTracker {
             lambda,
             anchor_phase: 0.0,
             anchor_count: 0,
-            prev_sig: 0.0,
             fast_ema: 0.0,
             history: std::collections::VecDeque::with_capacity(MAX_CONTEXT_HISTORY),
         }
@@ -140,7 +138,6 @@ impl CausalContextTracker {
     pub fn reset(&mut self) {
         self.anchor_phase = 0.0;
         self.anchor_count = 0;
-        self.prev_sig = 0.0;
         self.fast_ema = 0.0;
         self.history.clear();
     }
@@ -153,7 +150,6 @@ impl CausalContextTracker {
         if self.anchor_count == 0 {
             self.anchor_phase = ((sig as f64) * GOLDEN).fract();
             self.anchor_count = 1;
-            self.prev_sig = sig;
             self.fast_ema = sig;
             self.history.push_back(*coord);
             return 0.0;
@@ -171,15 +167,11 @@ impl CausalContextTracker {
         }
         let mean_prox = prox_sum / (self.history.len() as f32);
         let joint_prox = 0.5 * mean_prox + 0.5 * prox_max;
-        let ctx_id = (0.50 * anchor_spread
-            + 0.20 * self.prev_sig
-            + 0.15 * self.fast_ema
-            + 0.15 * joint_prox)
+        let ctx_id = (0.65 * anchor_spread + 0.20 * self.fast_ema + 0.15 * joint_prox)
             .clamp(0.0, 0.999_999);
 
         self.anchor_phase = (self.anchor_phase + (sig as f64) * GOLDEN).fract();
         self.anchor_count += 1;
-        self.prev_sig = sig;
         self.fast_ema = 0.80 * self.fast_ema + 0.20 * sig;
         if self.history.len() >= MAX_CONTEXT_HISTORY {
             self.history.pop_front();
