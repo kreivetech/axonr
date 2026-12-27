@@ -174,7 +174,7 @@ impl InitialTensorEncoder {
     }
 }
 
-const CONTEXT_MOD_WEIGHT: f32 = 0.20;
+const CONTEXT_MOD_WEIGHT: f32 = 0.22;
 const CONTEXT_BUCKETS: f32 = 32.0;
 
 #[inline]
