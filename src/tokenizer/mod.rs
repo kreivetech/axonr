@@ -139,13 +139,7 @@ impl HybridTokenizer {
         let mut non_ws_candidates: Vec<Vec<SenseCandidate>> = Vec::with_capacity(pieces.len());
 
         for piece in pieces {
-            let ctx_weight = if (1..=3).contains(&piece.text.chars().count())
-                && piece.text.chars().all(|c| c.is_alphabetic())
-            {
-                0.45
-            } else {
-                0.20
-            };
+            let ctx_weight = 0.20f32;
             if is_explicit_whitespace(piece.text) {
                 let ws_tok = if let Some(cached) =
                     fast_whitespace_token(&self.ascii_fast_cache, piece.text)

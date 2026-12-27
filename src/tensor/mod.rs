@@ -194,25 +194,6 @@ fn apply_context_to_base(context_id: f32, context_weight: f32, base: &mut [f32])
     let mut cat_p2 = 1.0f32;
     let mut cat_p1 = z_cat;
 
-    // For generalist short tokens (context_weight > 0.25), also inject a light
-    // contextual signature into the first 64 channels (x1) so both halves carry context.
-    let bit_weight = if context_weight > 0.25 { 0.20 } else { 0.0 };
-    if bit_weight > 0.0 {
-        let mut bp2 = 1.0f32;
-        let mut bp1 = z_cat;
-        for (i, slot) in base[..BITMASK_BITS].iter_mut().enumerate() {
-            let val = if i == 0 {
-                bp1
-            } else {
-                let next = (two_z_cat * bp1 - bp2).clamp(-1.0, 1.0);
-                bp2 = bp1;
-                bp1 = next;
-                next
-            };
-            *slot = (*slot + bit_weight * val).clamp(-1.0, 1.0);
-        }
-    }
-
     for (i, slot) in base[BITMASK_BITS..].iter_mut().enumerate() {
         let (ctx_val, cat_val) = if i == 0 {
             (ctx_p1, cat_p1)
