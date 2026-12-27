@@ -91,26 +91,34 @@ impl Lexicon {
         let mut lex = Self::new();
         let sym_cat = lex.get_or_create_category("symbol")?;
 
-        let groups: [(&str, &[&str]); 5] = [
+        let individual_groups: [(&str, &[&str]); 4] = [
             ("connector", &["_", "-", ".", ":", ";", ","]),
             (
                 "operator",
                 &["+", "*", "/", "=", "!", "<", ">", "&", "|", "%", "^"],
             ),
-            ("delimiter", &["(", ")", "[", "]", "{", "}", "\"", "'"]),
+            ("delimiter", &["(", ")", "[", "]", "{", "}", "\"", "'", "`"]),
             ("sigil", &["?", "@", "#", "$", "~", "\\"]),
-            ("whitespace", &[" ", "\n", "\t"]),
         ];
 
-        for (sub_name, symbols) in groups {
-            let mask = balanced_subcategory_mask("symbol", sub_name);
-            let sub_id = lex.get_or_create_subcategory(sym_cat, sub_name, mask)?;
-            let denom = symbols.len() as f32 + 1.0;
-            for (idx, sym) in symbols.iter().enumerate() {
-                let r = (idx as f32 + 1.0) / denom;
-                let coord = SenseCoord::new(sym_cat, sub_id, r, mask)?;
+        for (group_name, symbols) in individual_groups {
+            for &sym in symbols {
+                let sub_name = format!("{group_name}:{sym}");
+                let mask = balanced_subcategory_mask("symbol", &sub_name);
+                let sub_id = lex.get_or_create_subcategory(sym_cat, &sub_name, mask)?;
+                let coord = SenseCoord::new(sym_cat, sub_id, 0.5, mask)?;
                 lex.insert_entry("en", sym, SenseCandidate::new(coord, 1.0)?, Some(sym))?;
             }
+        }
+
+        let ws_mask = balanced_subcategory_mask("symbol", "whitespace");
+        let ws_sub_id = lex.get_or_create_subcategory(sym_cat, "whitespace", ws_mask)?;
+        let ws_terms = [" ", "\n", "\t"];
+        let denom = ws_terms.len() as f32 + 1.0;
+        for (idx, sym) in ws_terms.iter().enumerate() {
+            let r = (idx as f32 + 1.0) / denom;
+            let coord = SenseCoord::new(sym_cat, ws_sub_id, r, ws_mask)?;
+            lex.insert_entry("en", sym, SenseCandidate::new(coord, 1.0)?, Some(sym))?;
         }
 
         Ok(lex)

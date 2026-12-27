@@ -290,9 +290,9 @@ fn lexicon_load_dir_supports_minimal_single_tsv_and_sanitizes_errors() {
 fn balanced_default_symbols_and_composites_never_saturate_popcount() {
     let mut lex = Lexicon::with_default_symbols().expect("default symbols");
 
-    // All built-in symbol subcategories (connector, operator, delimiter, sigil, whitespace)
+    // All built-in symbol subcategories (32 individual symbols + whitespace)
     // must have exact 32-of-64 balance and share 16 category bits
-    assert_eq!(lex.subcategory_count(), 5);
+    assert_eq!(lex.subcategory_count(), 33);
     let sym_lo = lex.subcategories()[0].bitmask & 0xFFFF_FFFF;
     assert_eq!(sym_lo.count_ones(), 16);
     for sub in lex.subcategories() {
