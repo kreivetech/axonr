@@ -53,6 +53,7 @@ fn resolve_position(
             confidence: 1.0,
             leading_space: false,
             context_id: 0.0,
+            context_weight: 0.20,
         });
     }
 
@@ -105,6 +106,7 @@ fn resolve_position(
         confidence,
         leading_space: false,
         context_id: 0.0,
+        context_weight: 0.20,
     })
 }
 

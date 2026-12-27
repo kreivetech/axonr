@@ -86,6 +86,9 @@ pub struct ResolvedToken {
     /// Causal contextual signature in `[0.0, 1.0)` computed from preceding tokens
     /// and joint proximity to the active context window. `0.0` at sequence start or when unspecified.
     pub context_id: f32,
+    /// Contextual modulation weight applied in Phase 2 (`0.20` default, higher for
+    /// short generalist tokens like `"the"`, `"a"`, `"in"`, `"and"`).
+    pub context_weight: f32,
 }
 
 /// Computes the hybrid CPU proximity metric `Prox(a, b)` in `[0.0, 1.0]`.

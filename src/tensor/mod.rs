@@ -92,7 +92,7 @@ impl InitialTensorEncoder {
         if let Some(cached_base) = self.base_cache.get(&key) {
             if token.context_id > 0.0 {
                 let mut base = cached_base.clone();
-                apply_context_to_base(token.context_id, &mut base)?;
+                apply_context_to_base(token.context_id, token.context_weight, &mut base)?;
                 self.modulation
                     .forward_from_base(&token.coord, &base, &mut x)?;
             } else {
@@ -108,7 +108,7 @@ impl InitialTensorEncoder {
             self.base_cache.insert(key, base.clone());
         }
         if token.context_id > 0.0 {
-            apply_context_to_base(token.context_id, &mut base)?;
+            apply_context_to_base(token.context_id, token.context_weight, &mut base)?;
         }
         self.modulation
             .forward_from_base(&token.coord, &base, &mut x)?;
@@ -156,7 +156,7 @@ impl InitialTensorEncoder {
             if let Some(cached_base) = self.base_cache.get(&key) {
                 if tok.context_id > 0.0 {
                     base_buf.copy_from_slice(cached_base);
-                    apply_context_to_base(tok.context_id, &mut base_buf)?;
+                    apply_context_to_base(tok.context_id, tok.context_weight, &mut base_buf)?;
                     grads.accumulate_token_from_base(&tok.coord, &base_buf, dx)?;
                 } else {
                     grads.accumulate_token_from_base(&tok.coord, cached_base, dx)?;
@@ -164,7 +164,7 @@ impl InitialTensorEncoder {
             } else {
                 synthesize_base_into(&tok.coord, &mut base_buf)?;
                 if tok.context_id > 0.0 {
-                    apply_context_to_base(tok.context_id, &mut base_buf)?;
+                    apply_context_to_base(tok.context_id, tok.context_weight, &mut base_buf)?;
                 }
                 grads.accumulate_token_from_base(&tok.coord, &base_buf, dx)?;
             }
@@ -174,12 +174,11 @@ impl InitialTensorEncoder {
     }
 }
 
-const CONTEXT_MOD_WEIGHT: f32 = 0.20;
 const CONTEXT_BUCKETS: f32 = 32.0;
 
 #[inline]
-fn apply_context_to_base(context_id: f32, base: &mut [f32]) -> Result<()> {
-    if context_id <= 0.0 || base.len() <= BITMASK_BITS {
+fn apply_context_to_base(context_id: f32, context_weight: f32, base: &mut [f32]) -> Result<()> {
+    if context_id <= 0.0 || context_weight <= 0.0 || base.len() <= BITMASK_BITS {
         return Ok(());
     }
     let clamped = context_id.clamp(0.0, 0.999_999);
@@ -195,6 +194,25 @@ fn apply_context_to_base(context_id: f32, base: &mut [f32]) -> Result<()> {
     let mut cat_p2 = 1.0f32;
     let mut cat_p1 = z_cat;
 
+    // For generalist short tokens (context_weight > 0.25), also inject a light
+    // contextual signature into the first 64 channels (x1) so both halves carry context.
+    let bit_weight = if context_weight > 0.25 { 0.20 } else { 0.0 };
+    if bit_weight > 0.0 {
+        let mut bp2 = 1.0f32;
+        let mut bp1 = z_cat;
+        for (i, slot) in base[..BITMASK_BITS].iter_mut().enumerate() {
+            let val = if i == 0 {
+                bp1
+            } else {
+                let next = (two_z_cat * bp1 - bp2).clamp(-1.0, 1.0);
+                bp2 = bp1;
+                bp1 = next;
+                next
+            };
+            *slot = (*slot + bit_weight * val).clamp(-1.0, 1.0);
+        }
+    }
+
     for (i, slot) in base[BITMASK_BITS..].iter_mut().enumerate() {
         let (ctx_val, cat_val) = if i == 0 {
             (ctx_p1, cat_p1)
@@ -208,7 +226,7 @@ fn apply_context_to_base(context_id: f32, base: &mut [f32]) -> Result<()> {
             (c, b)
         };
         let sig = 0.65 * cat_val + 0.35 * ctx_val;
-        *slot = (*slot + CONTEXT_MOD_WEIGHT * sig).clamp(-1.0, 1.0);
+        *slot = (*slot + context_weight * sig).clamp(-1.0, 1.0);
     }
     Ok(())
 }

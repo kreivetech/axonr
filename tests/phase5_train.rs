@@ -158,6 +158,7 @@ fn full_sequence_reverse_scan_propagates_gradients_beyond_sixteen_tokens() {
             confidence: 1.0,
             leading_space: t > 0,
             context_id: 0.0,
+            context_weight: 0.20,
         })
         .collect();
 
@@ -218,6 +219,7 @@ fn short_sequence_and_non_finite_gradient_return_sanitized_errors() {
         confidence: 1.0,
         leading_space: false,
         context_id: 0.0,
+        context_weight: 0.20,
     }];
     let err = trainer
         .train_step(&mut model, &one_token)

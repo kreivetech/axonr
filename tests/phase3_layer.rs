@@ -16,6 +16,7 @@ fn make_token(cat: u16, sub: u16, r: f32, mask: u64) -> ResolvedToken {
         confidence: 1.0,
         leading_space: false,
         context_id: 0.0,
+        context_weight: 0.20,
     }
 }
 

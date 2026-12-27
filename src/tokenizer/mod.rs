@@ -135,10 +135,17 @@ impl HybridTokenizer {
         if pieces.is_empty() {
             return Err(AxonError::new(ErrorCode::EmptyInput));
         }
-        let mut slot_kinds: Vec<(SlotKind, bool)> = Vec::with_capacity(pieces.len());
+        let mut slot_kinds: Vec<(SlotKind, bool, f32)> = Vec::with_capacity(pieces.len());
         let mut non_ws_candidates: Vec<Vec<SenseCandidate>> = Vec::with_capacity(pieces.len());
 
         for piece in pieces {
+            let ctx_weight = if (1..=3).contains(&piece.text.chars().count())
+                && piece.text.chars().all(|c| c.is_alphabetic())
+            {
+                0.45
+            } else {
+                0.20
+            };
             if is_explicit_whitespace(piece.text) {
                 let ws_tok = if let Some(cached) =
                     fast_whitespace_token(&self.ascii_fast_cache, piece.text)
@@ -150,7 +157,7 @@ impl HybridTokenizer {
                     fast_whitespace_token(&self.ascii_fast_cache, piece.text)
                         .ok_or_else(|| AxonError::new(ErrorCode::LexiconLookupFailed))?
                 };
-                slot_kinds.push((SlotKind::Direct(ws_tok), piece.leading_space));
+                slot_kinds.push((SlotKind::Direct(ws_tok), piece.leading_space, ctx_weight));
                 continue;
             }
 
@@ -160,7 +167,7 @@ impl HybridTokenizer {
                     coord: sym_tok.coord,
                     prior: 1.0,
                 }]);
-                slot_kinds.push((SlotKind::Disambiguated(idx), piece.leading_space));
+                slot_kinds.push((SlotKind::Disambiguated(idx), piece.leading_space, ctx_weight));
                 continue;
             }
 
@@ -184,7 +191,7 @@ impl HybridTokenizer {
 
             let idx = non_ws_candidates.len();
             non_ws_candidates.push(candidates);
-            slot_kinds.push((SlotKind::Disambiguated(idx), piece.leading_space));
+            slot_kinds.push((SlotKind::Disambiguated(idx), piece.leading_space, ctx_weight));
         }
 
         // Disambiguate non-whitespace tokens so explicit newlines/tabs/indentation never
@@ -196,7 +203,7 @@ impl HybridTokenizer {
         };
 
         let mut output = Vec::with_capacity(slot_kinds.len());
-        for (kind, leading_space) in slot_kinds {
+        for (kind, leading_space, ctx_weight) in slot_kinds {
             let mut tok = match kind {
                 SlotKind::Direct(t) => t,
                 SlotKind::Disambiguated(idx) => resolved_non_ws
@@ -205,6 +212,7 @@ impl HybridTokenizer {
                     .ok_or_else(|| AxonError::new(ErrorCode::LexiconLookupFailed))?,
             };
             tok.leading_space = leading_space;
+            tok.context_weight = ctx_weight;
             output.push(tok);
         }
 
@@ -236,6 +244,7 @@ fn build_ascii_fast_cache(lexicon: &Lexicon) -> [Option<ResolvedToken>; 128] {
                 confidence: 1.0,
                 leading_space: false,
                 context_id: 0.0,
+                context_weight: 0.20,
             });
         }
     }
