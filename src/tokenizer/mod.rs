@@ -74,10 +74,10 @@ impl HybridTokenizer {
         })
     }
 
-    /// Creates a tokenizer initialized with default symbols/whitespace and
-    /// [`DEFAULT_SIMILARITY_THRESHOLD`].
+    /// Creates a tokenizer initialized with explicit whitespace symbols and
+    /// [`DEFAULT_SIMILARITY_THRESHOLD`], letting all words and punctuation emerge dynamically.
     pub fn with_defaults(config: &ModelConfig) -> Result<Self> {
-        let lexicon = Lexicon::with_default_symbols()?;
+        let lexicon = Lexicon::with_whitespace_symbols()?;
         Self::new(lexicon, config, DEFAULT_SIMILARITY_THRESHOLD)
     }
 

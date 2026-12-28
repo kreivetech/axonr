@@ -82,6 +82,14 @@ impl Lexicon {
         save_lexicon_dir(self, dir.as_ref())
     }
 
+    /// Creates a lexicon pre-populated only with explicit whitespace symbols (`" "`, `"\n"`, `"\t"`),
+    /// leaving all punctuation, operators, and words to emerge dynamically as normal tokens.
+    pub fn with_whitespace_symbols() -> Result<Self> {
+        let mut lex = Self::new();
+        lex.ensure_whitespace_symbols()?;
+        Ok(lex)
+    }
+
     /// Creates a lexicon pre-populated with standard punctuation, operator, and whitespace
     /// symbols registered in the canonical `"en"` dictionary under the `"symbol"` category.
     ///
@@ -89,35 +97,36 @@ impl Lexicon {
     /// category bits + 16 group-specific bits) so symbols never introduce popcount bias.
     pub fn with_default_symbols() -> Result<Self> {
         let mut lex = Self::new();
-        let sym_cat = lex.get_or_create_category("symbol")?;
 
         let individual_groups: [(&str, &[&str]); 4] = [
-            ("connector", &["_", "-", ".", ":", ";", ","]),
+            ("symbol_connector", &["_", "-", ".", ":", ";", ","]),
             (
-                "operator",
+                "symbol_operator",
                 &["+", "*", "/", "=", "!", "<", ">", "&", "|", "%", "^"],
             ),
-            ("delimiter", &["(", ")", "[", "]", "{", "}", "\"", "'", "`"]),
-            ("sigil", &["?", "@", "#", "$", "~", "\\"]),
+            ("symbol_delimiter", &["(", ")", "[", "]", "{", "}", "\"", "'", "`"]),
+            ("symbol_sigil", &["?", "@", "#", "$", "~", "\\"]),
         ];
 
-        for (group_name, symbols) in individual_groups {
+        for (cat_name, symbols) in individual_groups {
+            let cat_id = lex.get_or_create_category(cat_name)?;
             for &sym in symbols {
-                let sub_name = format!("{group_name}:{sym}");
-                let mask = balanced_subcategory_mask("symbol", &sub_name);
-                let sub_id = lex.get_or_create_subcategory(sym_cat, &sub_name, mask)?;
-                let coord = SenseCoord::new(sym_cat, sub_id, 0.5, mask)?;
+                let sub_name = format!("{cat_name}:{sym}");
+                let mask = balanced_subcategory_mask(cat_name, &sub_name);
+                let sub_id = lex.get_or_create_subcategory(cat_id, &sub_name, mask)?;
+                let coord = SenseCoord::new(cat_id, sub_id, 0.5, mask)?;
                 lex.insert_entry("en", sym, SenseCandidate::new(coord, 1.0)?, Some(sym))?;
             }
         }
 
-        let ws_mask = balanced_subcategory_mask("symbol", "whitespace");
-        let ws_sub_id = lex.get_or_create_subcategory(sym_cat, "whitespace", ws_mask)?;
+        let ws_cat = lex.get_or_create_category("symbol_whitespace")?;
+        let ws_mask = balanced_subcategory_mask("symbol_whitespace", "whitespace");
+        let ws_sub_id = lex.get_or_create_subcategory(ws_cat, "whitespace", ws_mask)?;
         let ws_terms = [" ", "\n", "\t"];
         let denom = ws_terms.len() as f32 + 1.0;
         for (idx, sym) in ws_terms.iter().enumerate() {
             let r = (idx as f32 + 1.0) / denom;
-            let coord = SenseCoord::new(sym_cat, ws_sub_id, r, ws_mask)?;
+            let coord = SenseCoord::new(ws_cat, ws_sub_id, r, ws_mask)?;
             lex.insert_entry("en", sym, SenseCandidate::new(coord, 1.0)?, Some(sym))?;
         }
 
@@ -125,10 +134,10 @@ impl Lexicon {
     }
 
     /// Ensures `" "`, `"\n"`, and `"\t"` exist in the `"en"` dictionary under
-    /// `"symbol"` / `"whitespace"` with a balanced 32-of-64 bitmask.
+    /// `"symbol_whitespace"` / `"whitespace"` with a balanced 32-of-64 bitmask.
     pub fn ensure_whitespace_symbols(&mut self) -> Result<()> {
-        let sym_cat = self.get_or_create_category("symbol")?;
-        let mask = balanced_subcategory_mask("symbol", "whitespace");
+        let sym_cat = self.get_or_create_category("symbol_whitespace")?;
+        let mask = balanced_subcategory_mask("symbol_whitespace", "whitespace");
         let sub_id = self.get_or_create_subcategory(sym_cat, "whitespace", mask)?;
         let sub_mask = self
             .subcategory_meta(sub_id)
