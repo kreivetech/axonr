@@ -138,7 +138,7 @@ impl HybridTokenizer {
         let mut non_ws_candidates: Vec<Vec<SenseCandidate>> = Vec::with_capacity(pieces.len());
 
         for piece in pieces {
-            let ctx_weight = 0.20f32;
+            let ctx_weight = 0.35f32;
             if is_explicit_whitespace(piece.text)
                 && let Some(cached) = fast_whitespace_token(&self.ascii_fast_cache, piece.text)
             {
@@ -229,7 +229,7 @@ fn build_ascii_fast_cache(lexicon: &Lexicon) -> [Option<ResolvedToken>; 128] {
                 confidence: 1.0,
                 leading_space: false,
                 context_id: 0.0,
-                context_weight: 0.20,
+                context_weight: 0.35,
             });
         }
     }
