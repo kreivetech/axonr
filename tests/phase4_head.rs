@@ -1,6 +1,6 @@
 use axonr::head::{
-    CrossHead, DecodeOptions, HeadGrads, HeadPrediction, OutputHead, decode_prediction,
-    decode_prediction_with_options, hybrid_loss, hybrid_loss_with_space,
+    CrossHead, DecodeOptions, HeadGrads, HeadPrediction, OutputHead, R_LOSS_SCALE,
+    decode_prediction, decode_prediction_with_options, hybrid_loss, hybrid_loss_with_space,
 };
 use axonr::tokenizer::{Lexicon, SenseCandidate, SenseCoord};
 use axonr::{AxonError, BITMASK_BITS, ErrorCode, ModelConfig};
@@ -51,7 +51,24 @@ fn wrong_sign_bit_has_strong_nonzero_gradient_with_no_dead_zone() {
     let out = hybrid_loss(&pred, &target, 0.75, 0.1).expect("loss");
 
     assert!(out.d_p_bit[0] < 0.0, "must pull bit 0 strongly upward");
-    assert!((out.d_p_r - 0.25 * 0.1).abs() < 1e-6);
+    assert!((out.d_p_r - R_LOSS_SCALE * 0.25 * 0.1).abs() < 1e-6);
+
+    // Measure exact r_loss and gradient amplification at minimum inflection gap (err = 0.06).
+    let inflection_pred = HeadPrediction {
+        bit_logits: [1.5f32; BITMASK_BITS],
+        r_pred: 0.26, // err = +0.06 vs target.coord = 0.20 (within quadratic Huber region)
+        space_logit: 1.5,
+    };
+    let infl_out = hybrid_loss(&inflection_pred, &target, 0.75, 0.1).expect("infl loss");
+    let expected_weight = R_LOSS_SCALE * (1.0 - 0.75);
+    let expected_grad = expected_weight * 0.06;
+    let expected_r_loss = expected_weight * 0.5 * 0.06 * 0.06;
+    println!(
+        "r_loss weight measurement (lambda=0.75, scale={R_LOSS_SCALE}): r_weight={expected_weight:.2} err=0.06 -> r_loss={:.6} d_p_r={:.6}",
+        infl_out.r_loss, infl_out.d_p_r
+    );
+    assert!((infl_out.d_p_r - expected_grad).abs() < 1e-6);
+    assert!((infl_out.r_loss - expected_r_loss).abs() < 1e-6);
 }
 
 #[test]

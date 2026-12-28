@@ -20,6 +20,10 @@ use crate::tokenizer::SenseCoord;
 /// Default weight on the structural leading-space Squared Hinge channel.
 pub const SPACE_LOSS_WEIGHT: f32 = 0.15;
 
+/// Scale multiplier on the fine coordinate `r` Huber loss so small inflection offsets remain
+/// well-conditioned relative to the 64-bit bitmask loss.
+pub const R_LOSS_SCALE: f32 = 4.0;
+
 /// Scalar loss breakdown and exact analytical gradients `(d_p_bit, d_p_r, d_p_space)`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LossOutput {
@@ -122,7 +126,7 @@ fn compute_hybrid_loss(
     } else {
         huber_delta * (abs_err - 0.5 * huber_delta)
     };
-    let r_weight = 1.0 - lambda;
+    let r_weight = R_LOSS_SCALE * (1.0 - lambda);
     let r_loss = r_weight * huber;
     let d_p_r = r_weight * err.clamp(-huber_delta, huber_delta);
 

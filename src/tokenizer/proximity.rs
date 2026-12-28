@@ -331,8 +331,8 @@ fn evaluate_candidate(
     }
 }
 
-/// Keeps the same category and subcategory for a near variation while applying a small
-/// deterministic offset on `r` so `"break"` and `"breaking"` stay close yet distinct.
+/// Keeps the same category and subcategory for a near variation while applying an
+/// edit-distance-ordered offset on `r` so closer inflections stay strictly nearer the root.
 fn apply_variation_shift(
     senses: &[SenseCandidate],
     query: &str,
@@ -342,12 +342,11 @@ fn apply_variation_shift(
         return senses.to_vec();
     }
 
-    let offset = deterministic_tiny_offset(query);
     senses
         .iter()
         .map(|s| {
             let mut coord = s.coord;
-            coord.coord = (coord.coord + offset).rem_euclid(1.0 - f32::EPSILON);
+            coord.coord = proximity_shifted_coord(coord.coord, query, matched);
             SenseCandidate {
                 coord,
                 prior: s.prior,
@@ -429,27 +428,27 @@ const CATEGORY_JOIN_JACCARD: f32 = 0.50;
 fn create_novel_subcategory(lexicon: &mut Lexicon, lang: &str, key: &str) -> Result<SenseCoord> {
     let term_mask = emergent_term_mask(key);
     let closest = find_closest_subcategory(lexicon, term_mask);
-    let r = deterministic_unit_coord(key);
-
     let is_single_char = key.chars().count() == 1;
-    let (cat, sub_id, final_mask) = match closest {
+    let (cat, sub_id, final_mask, r) = match closest {
         Some((sub_id, cat_id, sub_mask, jaccard))
             if !is_single_char && jaccard >= SUBCATEGORY_JOIN_JACCARD =>
         {
-            (cat_id, sub_id, sub_mask)
+            let anchored_r = anchor_coord_in_subcategory(lexicon, lang, sub_id, key)
+                .unwrap_or_else(|| deterministic_unit_coord(key));
+            (cat_id, sub_id, sub_mask, anchored_r)
         }
         Some((_, cat_id, sub_mask, jaccard)) if jaccard >= CATEGORY_JOIN_JACCARD => {
             let sub_name = format!("s_{}", lexicon.subcategories().len());
             let blended = blend_balanced_masks(sub_mask, term_mask);
             let sub_id = lexicon.get_or_create_subcategory(cat_id, &sub_name, blended)?;
-            (cat_id, sub_id, blended)
+            (cat_id, sub_id, blended, deterministic_unit_coord(key))
         }
         _ => {
             let cat_name = format!("c_{}", lexicon.categories().len());
             let cat_id = lexicon.get_or_create_category(&cat_name)?;
             let sub_name = format!("s_{}", lexicon.subcategories().len());
             let sub_id = lexicon.get_or_create_subcategory(cat_id, &sub_name, term_mask)?;
-            (cat_id, sub_id, term_mask)
+            (cat_id, sub_id, term_mask, deterministic_unit_coord(key))
         }
     };
 
@@ -604,9 +603,48 @@ fn select_top_32_bits(votes: &[i32; 64], tie_seed: u64) -> u64 {
     mask
 }
 
-fn deterministic_tiny_offset(text: &str) -> f32 {
-    let h = fnv1a64(text);
-    (((h % 99) + 1) as f32) * 0.0005
+fn anchor_coord_in_subcategory(
+    lexicon: &Lexicon,
+    lang: &str,
+    sub_id: u16,
+    key: &str,
+) -> Option<f32> {
+    let table = lexicon
+        .decode_table(lang, sub_id)
+        .or_else(|| (!lang.eq_ignore_ascii_case("en")).then(|| lexicon.decode_table("en", sub_id)).flatten())?;
+    let mut best: Option<(f32, usize, f32, &str)> = None;
+    for (r_anchor, term) in table {
+        let sim = orthographic_similarity(key, term);
+        let dist = damerau_levenshtein(key, term);
+        let replace = match best {
+            None => true,
+            Some((best_sim, best_dist, _, _)) => sim > best_sim || (sim == best_sim && dist < best_dist),
+        };
+        if replace {
+            best = Some((sim, dist, *r_anchor, term.as_str()));
+        }
+    }
+    best.map(|(_, _, anchor_r, anchor_term)| proximity_shifted_coord(anchor_r, key, anchor_term))
+}
+
+fn proximity_shifted_coord(base_r: f32, query: &str, anchor: &str) -> f32 {
+    if query == anchor {
+        return base_r;
+    }
+    let dist = damerau_levenshtein(query, anchor);
+    let h = fnv1a64(query);
+    let offset = match dist {
+        0 => 0.0,
+        1 => 0.06 + ((h % 30) as f32) * 0.001,
+        2 => 0.10 + ((h % 30) as f32) * 0.001,
+        _ => 0.14 + ((h % 35) as f32) * 0.001,
+    };
+    let shifted = base_r + offset;
+    if shifted < 1.0 - f32::EPSILON {
+        shifted
+    } else {
+        (base_r - offset).max(0.0)
+    }
 }
 
 fn deterministic_unit_coord(text: &str) -> f32 {

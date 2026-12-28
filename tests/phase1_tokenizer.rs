@@ -145,6 +145,27 @@ fn morphological_variation_keeps_same_subcategory_with_distinct_r() {
     assert_eq!(seq[0].coord.category, seq[1].coord.category);
     assert_eq!(seq[0].coord.subcategory, seq[1].coord.subcategory);
     assert!(proximity(&seq[0].coord, &seq[1].coord, 0.75) >= 0.75);
+    let break_dr = (seq[0].coord.coord - seq[1].coord.coord).abs();
+    assert!(
+        (0.06..=0.18).contains(&break_dr),
+        "expected morphological r separation in [0.06, 0.18], got {break_dr:.4}"
+    );
+
+    // Real inflections from emergent vocabulary ("propose"/"proposes", "animal"/"animals",
+    // "elizabeth"/"elizabethan") must stay in the same subcategory with >= 0.06 separation in r.
+    let mut emergent_tok = HybridTokenizer::with_defaults(&ModelConfig::default()).expect("default tok");
+    for pair in ["propose proposes", "animal animals", "elizabeth elizabethan"] {
+        let pseq = emergent_tok.tokenize("en", pair).expect("pair");
+        assert_eq!(pseq[0].coord.subcategory, pseq[1].coord.subcategory, "pair: {pair}");
+        let dr = (pseq[0].coord.coord - pseq[1].coord.coord).abs();
+        let prox = proximity(&pseq[0].coord, &pseq[1].coord, 0.75);
+        println!("morphology pair '{pair}': same_subcat=true dr={dr:.4} prox={prox:.4}");
+        assert!(
+            dr >= 0.06,
+            "expected >= 0.06 separation in r for '{pair}', got {dr:.4}"
+        );
+        assert!(prox >= 0.75);
+    }
 
     // Even if "ed" exists as a standalone entry, "remembered" must resolve via morphology
     // into "remember"'s subcategory (Section 1.3 item 1), NOT as "comp:remembered".
@@ -952,4 +973,46 @@ fn causal_context_id_distribution_across_diverse_prompts() {
         last_a, last_b,
         "expected distinct context_id for shared trailing 'in': {last_a:#018x} vs {last_b:#018x}"
     );
+}
+
+#[test]
+fn subcategory_and_r_order_reflects_edit_distance() {
+    let mut tok = HybridTokenizer::with_defaults(&ModelConfig::default()).expect("default tok");
+
+    let families = [
+        ("break", &["breaks", "breaking"][..]),
+        ("propose", &["proposes", "proposing"][..]),
+        ("remember", &["remembers", "remembered"][..]),
+        ("elizabeth", &["elizabeths", "elizabethan"][..]),
+    ];
+
+    for (root_word, variants) in families {
+        let root_tok = tok.tokenize("en", root_word).expect("root")[0];
+        let mut dist_dr_pairs = Vec::new();
+        for &var in variants {
+            let var_tok = tok.tokenize("en", var).expect("var")[0];
+            let edit_dist = damerau_levenshtein(root_word, var);
+            let dr = (var_tok.coord.coord - root_tok.coord.coord).abs();
+            let prox = proximity(&root_tok.coord, &var_tok.coord, 0.75);
+            let same_sub = root_tok.coord.subcategory == var_tok.coord.subcategory;
+            println!(
+                "family '{root_word}' -> '{var}': edit_dist={edit_dist} same_subcat={same_sub} r_root={:.4} r_var={:.4} dr={dr:.4} prox={prox:.4}",
+                root_tok.coord.coord, var_tok.coord.coord
+            );
+            assert!(same_sub, "expected '{root_word}' and '{var}' in same subcategory");
+            assert!(prox > 0.95, "expected prox > 0.95 for '{var}', got {prox:.4}");
+            dist_dr_pairs.push((edit_dist, dr, var));
+        }
+
+        let monotonic = dist_dr_pairs[0].1 < dist_dr_pairs[1].1;
+        println!(
+            "family '{root_word}' order monotonic (dist={} dr={:.4} < dist={} dr={:.4}): {monotonic}",
+            dist_dr_pairs[0].0, dist_dr_pairs[0].1, dist_dr_pairs[1].0, dist_dr_pairs[1].1
+        );
+        assert!(
+            monotonic,
+            "expected closer variation '{}' (dist={}) to have smaller dr than '{}' (dist={})",
+            dist_dr_pairs[0].2, dist_dr_pairs[0].0, dist_dr_pairs[1].2, dist_dr_pairs[1].0
+        );
+    }
 }

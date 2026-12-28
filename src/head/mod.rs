@@ -14,7 +14,7 @@ pub use decode::{
     DecodeOptions, DecodedPrediction, binarize_logits, bipolar_margin_score, decode_prediction,
     decode_prediction_with_options,
 };
-pub use loss::{LossOutput, SPACE_LOSS_WEIGHT, hybrid_loss, hybrid_loss_with_space};
+pub use loss::{LossOutput, R_LOSS_SCALE, SPACE_LOSS_WEIGHT, hybrid_loss, hybrid_loss_with_space};
 pub use projection::{CrossHead, HeadGrads, HeadPrediction};
 
 /// High-level Phase 4 orchestrator wrapping [`CrossHead`], hybrid loss hyperparameters,
