@@ -21,7 +21,9 @@ pub use disambiguate::disambiguate_sequence;
 pub use io::{load_lexicon_dir, save_lexicon_dir};
 pub use lexicon::{CategoryMeta, Lexicon, SubcategoryMeta};
 pub use proximity::{damerau_levenshtein, orthographic_similarity, resolve_term_candidates};
-pub use disambiguate::{CausalContextTracker, assign_causal_context};
+pub use disambiguate::{
+    CausalContextTracker, assign_causal_context, assign_causal_context_with_decay,
+};
 pub use sense::{ResolvedToken, SenseCandidate, SenseCoord, proximity};
 
 /// Default normalized orthographic similarity acceptance threshold (`tau`).
@@ -48,11 +50,13 @@ pub struct SegmentedPiece<'a> {
 pub struct HybridTokenizer {
     lexicon: Lexicon,
     lambda: f32,
+    context_decay: f32,
     window: usize,
     similarity_threshold: f32,
     ascii_fast_cache: [Option<ResolvedToken>; 128],
     resolve_cache: HashMap<(String, String), Vec<SenseCandidate>>,
     max_resolve_cache_entries: usize,
+    special_tokens: Vec<String>,
 }
 
 impl HybridTokenizer {
@@ -67,12 +71,38 @@ impl HybridTokenizer {
         Ok(Self {
             lexicon,
             lambda: config.lambda,
+            context_decay: config.context_decay,
             window: config.disambiguate_window,
             similarity_threshold,
             ascii_fast_cache,
             resolve_cache: HashMap::new(),
             max_resolve_cache_entries: dynamic_cache_entry_budget(160),
+            special_tokens: Vec::new(),
         })
+    }
+
+    /// Registers an atomic special token (such as `"<think>"`, `"</think>"`, or `"<eos>"`)
+    /// so segmentation never splits it and both encoding and decoding treat it as one unit.
+    pub fn register_special_token(&mut self, token: &str) -> Result<()> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Err(AxonError::new(ErrorCode::EmptyInput));
+        }
+        if !self.special_tokens.iter().any(|s| s == trimmed) {
+            self.special_tokens.push(trimmed.to_string());
+            // Match longest special tokens first during segmentation.
+            self.special_tokens
+                .sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        }
+        let candidates = resolve_term_candidates(
+            &mut self.lexicon,
+            "en",
+            trimmed,
+            self.similarity_threshold,
+        )?;
+        self.resolve_cache
+            .insert(("en".to_string(), trimmed.to_lowercase()), candidates);
+        Ok(())
     }
 
     /// Creates a tokenizer initialized with an empty lexicon and
@@ -131,7 +161,7 @@ impl HybridTokenizer {
     ///   internal composites (`"userName"`, `"user_name"`, `"don't"`, `"90-60=30"`).
     pub fn tokenize(&mut self, lang: &str, text: &str) -> Result<Vec<ResolvedToken>> {
         let lang_norm = lang.to_lowercase();
-        let pieces = segment_text_with_lexicon(text, &self.lexicon, &lang_norm);
+        let pieces = segment_text_inner(text, Some((&self.lexicon, &lang_norm)), &self.special_tokens);
         if pieces.is_empty() {
             return Err(AxonError::new(ErrorCode::EmptyInput));
         }
@@ -202,7 +232,7 @@ impl HybridTokenizer {
             output.push(tok);
         }
 
-        assign_causal_context(&mut output, self.lambda);
+        assign_causal_context_with_decay(&mut output, self.lambda, self.context_decay);
         Ok(output)
     }
 }
@@ -277,7 +307,7 @@ fn fast_single_ascii_token(
 ///   `"$"` + `"100"`) while internal composites (`"userName"`, `"user_name"`, `"don't"`,
 ///   `"90-60=30"`) remain intact.
 pub fn segment_text(text: &str) -> Vec<SegmentedPiece<'_>> {
-    segment_text_inner(text, None)
+    segment_text_inner(text, None, &[])
 }
 
 /// Segments raw text while consulting `lexicon` before splitting outer boundary
@@ -287,12 +317,13 @@ pub fn segment_text_with_lexicon<'a>(
     lexicon: &Lexicon,
     lang: &str,
 ) -> Vec<SegmentedPiece<'a>> {
-    segment_text_inner(text, Some((lexicon, lang)))
+    segment_text_inner(text, Some((lexicon, lang)), &[])
 }
 
 fn segment_text_inner<'a>(
     text: &'a str,
     lex_ctx: Option<(&Lexicon, &str)>,
+    special_tokens: &[String],
 ) -> Vec<SegmentedPiece<'a>> {
     if text.trim().is_empty() {
         return Vec::new();
@@ -339,6 +370,15 @@ fn segment_text_inner<'a>(
         }
 
         let rest = &text[i..];
+        if let Some(sp) = special_tokens.iter().find(|s| rest.starts_with(s.as_str())) {
+            out.push(SegmentedPiece {
+                text: &text[i..i + sp.len()],
+                leading_space: pending_space,
+            });
+            pending_space = false;
+            i += sp.len();
+            continue;
+        }
         let Some(first_ch) = rest.chars().next() else {
             break;
         };

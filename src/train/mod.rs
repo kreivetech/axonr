@@ -12,11 +12,11 @@ use crate::backend::{ActiveBackend, ComputeBackend, CpuBackend, GpuBackend};
 use crate::config::{ModelConfig, TrainConfig};
 use crate::error::{AxonError, ErrorCode, Result};
 use crate::head::{
-    DecodeOptions, DecodedPrediction, HeadGrads, HeadPrediction, OutputHead,
+    DecodeOptions, DecodedPrediction, HeadGrads, HeadPrediction, OutputHead, decode_prediction,
 };
 use crate::layer::{LayerGrads, LayerStack, LayerState};
 use crate::tensor::{InitialTensorEncoder, ModulationGrads};
-use crate::tokenizer::{CausalContextTracker, Lexicon, ResolvedToken};
+use crate::tokenizer::{CausalContextTracker, HybridTokenizer, Lexicon, ResolvedToken};
 
 pub use backward::{backward_stack, backward_stack_with_backend};
 pub use checkpoint::{
@@ -237,7 +237,10 @@ impl AxonModel {
         Ok(GenerationSession {
             states: self.stack.new_states()?,
             steps_processed: 0,
-            context_tracker: CausalContextTracker::new(self.config.lambda),
+            context_tracker: CausalContextTracker::with_decay(
+                self.config.lambda,
+                self.config.context_decay,
+            ),
         })
     }
 
@@ -299,6 +302,44 @@ impl AxonModel {
             last_pred = Some(self.step_session_with_backend(session, tok, backend)?);
         }
         last_pred.ok_or_else(|| AxonError::new(ErrorCode::EmptyInput))
+    }
+
+    /// Streams tokens incrementally until `eos_token` is emitted (or `max_tokens` is reached
+    /// when `Some(limit)` is provided; `None` imposes no output length cap).
+    pub fn generate_until_eos(
+        &mut self,
+        prompt: &[ResolvedToken],
+        tokenizer: &mut HybridTokenizer,
+        lang: &str,
+        eos_token: &str,
+        max_tokens: Option<usize>,
+    ) -> Result<String> {
+        let mut session = self.start_session()?;
+        let mut pred = self.feed_prompt_session(&mut session, prompt)?;
+        let mut out = String::new();
+        let mut generated = 0usize;
+
+        loop {
+            if let Some(limit) = max_tokens
+                && generated >= limit
+            {
+                break;
+            }
+            let decoded = decode_prediction(&pred, tokenizer.lexicon(), lang)?;
+            if decoded.term == eos_token {
+                break;
+            }
+            if decoded.leading_space && !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&decoded.term);
+            generated += 1;
+
+            let next_tok = tokenizer.tokenize(lang, &decoded.term)?[0];
+            pred = self.step_session(&mut session, &next_tok)?;
+        }
+
+        Ok(out)
     }
 }
 

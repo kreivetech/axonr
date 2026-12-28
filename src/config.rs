@@ -22,6 +22,8 @@ pub struct ModelConfig {
     pub energy_decay: f32,
     /// Local half-window radius (`W`) for Phase 1 polysemy disambiguation.
     pub disambiguate_window: usize,
+    /// Per-step decay factor in `(0, 1)` for Phase 1 causal `context_id: u64` bit votes.
+    pub context_decay: f32,
 }
 
 impl Default for ModelConfig {
@@ -35,6 +37,7 @@ impl Default for ModelConfig {
             huber_delta: 0.1,
             energy_decay: 0.95,
             disambiguate_window: 4,
+            context_decay: 0.94,
         }
     }
 }
@@ -71,6 +74,7 @@ impl ModelConfig {
 
         validate_open_unit(self.lambda)?;
         validate_open_unit(self.energy_decay)?;
+        validate_open_unit(self.context_decay)?;
         validate_positive_finite(self.huber_delta)?;
 
         if self.disambiguate_window == 0 {

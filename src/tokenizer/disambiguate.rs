@@ -115,14 +115,22 @@ fn resolve_position(
 #[derive(Debug, Clone)]
 pub struct CausalContextTracker {
     anchor_count: usize,
+    decay: f64,
     bit_votes: [f64; 64],
 }
 
 impl CausalContextTracker {
-    /// Creates a new empty tracker (`lambda` retained for API compatibility).
-    pub fn new(_lambda: f32) -> Self {
+    /// Creates a new empty tracker with default decay `0.94` (`lambda` retained for API compatibility).
+    pub fn new(lambda: f32) -> Self {
+        Self::with_decay(lambda, 0.94)
+    }
+
+    /// Creates a new empty tracker with explicit per-step `decay` in `(0, 1)`.
+    pub fn with_decay(_lambda: f32, decay: f32) -> Self {
+        let clamped_decay = f64::from(decay).clamp(1e-6, 1.0 - 1e-6);
         Self {
             anchor_count: 0,
+            decay: clamped_decay,
             bit_votes: [0.0; 64],
         }
     }
@@ -136,6 +144,9 @@ impl CausalContextTracker {
     /// Computes the 64-bit causal `context_id` SimHash for `coord` given all
     /// preceding tokens, then updates the tracker state with `coord`.
     pub fn step(&mut self, coord: &crate::tokenizer::sense::SenseCoord) -> u64 {
+        let fast_alpha = 1.0 - self.decay;
+        let slow_decay = 1.0 - fast_alpha * 0.1;
+        let slow_alpha = 1.0 - slow_decay;
         let mixed_mask = coord.bitmask
             ^ coord
                 .bitmask
@@ -148,7 +159,12 @@ impl CausalContextTracker {
                 } else {
                     -1.0
                 };
-                *vote = 0.06 * bit_sign;
+                // Odd bits anchor the prompt prefix; even bits track local phrasing.
+                *vote = if b % 2 == 1 {
+                    bit_sign
+                } else {
+                    fast_alpha * bit_sign
+                };
             }
             return 0;
         }
@@ -167,16 +183,25 @@ impl CausalContextTracker {
             } else {
                 -1.0
             };
-            *vote = 0.94 * *vote + 0.06 * bit_sign;
+            if b % 2 == 1 {
+                *vote = slow_decay * *vote + slow_alpha * bit_sign;
+            } else {
+                *vote = self.decay * *vote + fast_alpha * bit_sign;
+            }
         }
 
         context_id
     }
 }
 
-/// Assigns 64-bit causal `context_id` values across `tokens` in place.
+/// Assigns 64-bit causal `context_id` values across `tokens` in place using default decay.
 pub fn assign_causal_context(tokens: &mut [ResolvedToken], lambda: f32) {
-    let mut tracker = CausalContextTracker::new(lambda);
+    assign_causal_context_with_decay(tokens, lambda, 0.94);
+}
+
+/// Assigns 64-bit causal `context_id` values across `tokens` in place using explicit `decay`.
+pub fn assign_causal_context_with_decay(tokens: &mut [ResolvedToken], lambda: f32, decay: f32) {
+    let mut tracker = CausalContextTracker::with_decay(lambda, decay);
     for tok in tokens.iter_mut() {
         tok.context_id = tracker.step(&tok.coord);
     }

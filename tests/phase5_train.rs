@@ -1090,3 +1090,77 @@ fn zero_dictionary_eval_chat_10_lines_learns_dynamic_answers() {
         "mismatch on eval_chat lines: {failed_lines:?}"
     );
 }
+
+#[test]
+fn think_and_eos_training_generates_until_stop_without_length_cap() {
+    let model_cfg = ModelConfig {
+        chebyshev_order: 16,
+        num_layers: 3,
+        rank: 16,
+        context_decay: 0.99,
+        ..ModelConfig::default()
+    };
+
+    let mut tok = HybridTokenizer::with_defaults(&model_cfg).expect("tok");
+    tok.register_special_token("<think>").expect("think");
+    tok.register_special_token("</think>").expect("/think");
+    tok.register_special_token("<eos>").expect("eos");
+
+    let pairs = [
+        (
+            "user: sum two and three assistant:",
+            "<think> add two plus three gives five </think> five <eos>",
+        ),
+        (
+            "user: capital of france assistant:",
+            "<think> france capital city is paris </think> paris <eos>",
+        ),
+    ];
+
+    let seqs: Vec<Vec<_>> = pairs
+        .iter()
+        .map(|(p, a)| tok.tokenize("en", &format!("{p} {a}")).expect("seq"))
+        .collect();
+    let seq_refs: Vec<&[_]> = seqs.iter().map(Vec::as_slice).collect();
+
+    let mut model = AxonModel::new(
+        model_cfg.clone(),
+        tok.lexicon().category_count(),
+        tok.lexicon().subcategory_count(),
+        777,
+    )
+    .expect("model");
+    let train_cfg = TrainConfig {
+        learning_rate: 3e-2,
+        ..TrainConfig::default()
+    };
+    let mut trainer = Trainer::new(&model_cfg, train_cfg).expect("trainer");
+
+    let first = trainer.train_batch(&mut model, &seq_refs).expect("first");
+    let mut last = first;
+    for step in 1..400u64 {
+        let lr = algebraic_lr(3e-2, 5e-4, step, 10, 0.015);
+        trainer.set_learning_rate(lr).expect("lr");
+        last = trainer.train_batch(&mut model, &seq_refs).expect("batch");
+    }
+    assert!(
+        last.mean_loss < first.mean_loss * 0.25,
+        "expected <think> convergence: first={} last={}",
+        first.mean_loss,
+        last.mean_loss
+    );
+
+    for (prompt_str, expected_with_eos) in pairs {
+        let prompt = tok.tokenize("en", prompt_str).expect("prompt");
+        let generated = model
+            .generate_until_eos(&prompt, &mut tok, "en", "<eos>", None)
+            .expect("generate_until_eos");
+        let expected_trimmed = expected_with_eos
+            .strip_suffix(" <eos>")
+            .unwrap_or(expected_with_eos);
+        assert_eq!(
+            generated, expected_trimmed,
+            "prompt '{prompt_str}' generated '{generated}' instead of '{expected_trimmed}'"
+        );
+    }
+}

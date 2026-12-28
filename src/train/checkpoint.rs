@@ -104,6 +104,7 @@ pub fn load_checkpoint(path: &Path) -> Result<AxonModel> {
         huber_delta: read_f32(&mut r)?,
         energy_decay: read_f32(&mut r)?,
         disambiguate_window: read_u32(&mut r)? as usize,
+        context_decay: ModelConfig::default().context_decay,
     };
     config.validate()?;
 

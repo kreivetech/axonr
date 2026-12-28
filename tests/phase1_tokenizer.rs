@@ -1016,3 +1016,39 @@ fn subcategory_and_r_order_reflects_edit_distance() {
         );
     }
 }
+
+#[test]
+fn special_tokens_and_slow_context_decay_preserve_think_boundaries() {
+    let cfg = ModelConfig {
+        context_decay: 0.99,
+        ..ModelConfig::default()
+    };
+    let mut tok = HybridTokenizer::with_defaults(&cfg).expect("tok");
+    tok.register_special_token("<think>").expect("reg think");
+    tok.register_special_token("</think>").expect("reg /think");
+    tok.register_special_token("<eos>").expect("reg eos");
+
+    let seq = tok
+        .tokenize("en", "user: question <think> step one </think> answer <eos>")
+        .expect("tokenize");
+    // "user" ":" "question" "<think>" "step" "one" "</think>" "answer" "<eos>" -> 9 atomic tokens
+    assert_eq!(seq.len(), 9, "expected atomic special tokens, got {} tokens", seq.len());
+    assert_ne!(seq[3].coord, seq[6].coord);
+    assert_ne!(seq[6].coord, seq[8].coord);
+
+    // After 150 identical shared reasoning filler tokens, slow context_decay=0.99 must still
+    // separate two prompts with different origins.
+    let filler = "step next check ".repeat(50);
+    let seq_a = tok
+        .tokenize("en", &format!("quantum photon laser <think> {filler}</think>"))
+        .expect("seq_a");
+    let seq_b = tok
+        .tokenize("en", &format!("gourmet pastry kitchen <think> {filler}</think>"))
+        .expect("seq_b");
+    let ctx_a = seq_a.last().expect("last a").context_id;
+    let ctx_b = seq_b.last().expect("last b").context_id;
+    assert_ne!(
+        ctx_a, ctx_b,
+        "expected slow context_decay=0.99 to keep prompt context distinct after 150 <think> tokens"
+    );
+}
