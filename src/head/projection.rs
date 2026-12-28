@@ -14,6 +14,8 @@ use crate::backend::{ComputeBackend, CpuBackend};
 use crate::config::BITMASK_BITS;
 use crate::error::{AxonError, ErrorCode, Result};
 
+type HiddenActivations = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
+
 /// Raw pre-clip 66-D coordinate prediction emitted by [`CrossHead::forward`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HeadPrediction {
@@ -161,7 +163,7 @@ impl CrossHead {
         &self,
         y: &[f32],
         backend: &dyn ComputeBackend,
-    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> {
+    ) -> Result<HiddenActivations> {
         let mut pre1 = vec![0.0f32; self.dim];
         backend.matvec(&self.w_mix, self.dim, self.dim, y, &mut pre1)?;
         let mut h1 = vec![0.0f32; self.dim];
@@ -201,14 +203,13 @@ impl CrossHead {
         let (_, _, _, h) = self.compute_hidden(y, backend)?;
         let mut bit_logits = [0.0f32; BITMASK_BITS];
         backend.matvec(&self.w_bit, BITMASK_BITS, self.dim, &h, &mut bit_logits)?;
-        for i in 0..BITMASK_BITS {
-            bit_logits[i] += self.d_bit[i];
+        for (logit, &bias) in bit_logits.iter_mut().zip(self.d_bit.iter()).take(BITMASK_BITS) {
+            *logit += bias;
         }
 
         let mut r_pred = self.d_r;
         let mut space_logit = self.d_space;
-        for j in 0..self.dim {
-            let hj = h[j];
+        for (j, &hj) in h.iter().enumerate().take(self.dim) {
             r_pred += self.w_r[j] * hj;
             space_logit += self.w_space[j] * hj;
         }
@@ -275,8 +276,8 @@ impl CrossHead {
 
         let (pre1, h1, pre2, h2) = self.compute_hidden(y, backend)?;
 
-        for i in 0..BITMASK_BITS {
-            grads.d_d_bit[i] += d_p_bit[i];
+        for (d_bit, &g_bit) in grads.d_d_bit.iter_mut().zip(d_p_bit.iter()).take(BITMASK_BITS) {
+            *d_bit += g_bit;
         }
 
         backend.accumulate_outer(&mut grads.d_w_bit, d_p_bit, &h2)?;

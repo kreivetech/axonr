@@ -8,6 +8,8 @@ use crate::error::{AxonError, ErrorCode, Result};
 use crate::layer::{LayerGrads, LayerStack, ReversibleLayer, SlotUpdateKind, StepTrace};
 use crate::tensor::{dequantize_i16, dequantize_slice_i16};
 
+type SingleLayerBackwardOutput = (Vec<Vec<f32>>, Vec<Vec<f32>>, LayerGrads);
+
 /// Runs exact backward propagation through all `L` reversible layers in `stack` on CPU.
 pub fn backward_stack(
     stack: &LayerStack,
@@ -81,7 +83,7 @@ fn backward_single_layer(
     traces: &[StepTrace],
     k_max: usize,
     backend: &dyn ComputeBackend,
-) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>, LayerGrads)> {
+) -> Result<SingleLayerBackwardOutput> {
     let seq_len = ys.len();
     let half_dim = layer.half_dim();
     let model_dim = layer.model_dim();

@@ -95,16 +95,21 @@ fn compute_hybrid_loss(
     let mut bit_sq_sum = 0.0f32;
     let mut d_p_bit = [0.0f32; BITMASK_BITS];
 
-    for i in 0..BITMASK_BITS {
+    for (i, (grad_slot, &logit)) in d_p_bit
+        .iter_mut()
+        .zip(prediction.bit_logits.iter())
+        .enumerate()
+        .take(BITMASK_BITS)
+    {
         let u_star = if ((target.bitmask >> i) & 1) == 1 {
             1.0f32
         } else {
             -1.0f32
         };
-        let margin = (1.0 - u_star * prediction.bit_logits[i]).max(0.0);
+        let margin = (1.0 - u_star * logit).max(0.0);
         if margin > 0.0 {
             bit_sq_sum += margin * margin;
-            d_p_bit[i] = -2.0 * bit_scale * u_star * margin;
+            *grad_slot = -2.0 * bit_scale * u_star * margin;
         }
     }
 

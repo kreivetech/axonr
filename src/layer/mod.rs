@@ -14,6 +14,9 @@ pub use context::{read_context, slot_affinity};
 pub use reversible::{LayerGrads, ReversibleLayer, softsign, softsign_deriv};
 pub use state::{CategorySlot, LayerState, SlotUpdateKind, StepTrace};
 
+/// Output returned by [`LayerStack::forward_sequence`] and [`LayerStack::forward_sequence_with_backend`].
+pub type SequenceForwardOutput = (Vec<Vec<f32>>, Vec<Vec<StepTrace>>);
+
 /// Stack of `L` reversible sparse categorical memory layers.
 #[derive(Debug, Clone)]
 pub struct LayerStack {
@@ -129,7 +132,7 @@ impl LayerStack {
         &self,
         xs: &[Vec<f32>],
         tokens: &[ResolvedToken],
-    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<StepTrace>>)> {
+    ) -> Result<SequenceForwardOutput> {
         self.forward_sequence_with_backend(xs, tokens, &CpuBackend::single_thread())
     }
 
@@ -143,7 +146,7 @@ impl LayerStack {
         xs: &[Vec<f32>],
         tokens: &[ResolvedToken],
         backend: &dyn ComputeBackend,
-    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<StepTrace>>)> {
+    ) -> Result<SequenceForwardOutput> {
         if xs.is_empty() || tokens.is_empty() {
             return Err(AxonError::new(ErrorCode::EmptyInput));
         }

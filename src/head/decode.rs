@@ -172,9 +172,13 @@ pub fn decode_prediction_with_options(
 
     let mut clamped = [0.0f32; BITMASK_BITS];
     let mut total_w = 0.0f32;
-    for i in 0..BITMASK_BITS {
-        let w = prediction.bit_logits[i].clamp(-1.0, 1.0);
-        clamped[i] = w;
+    for (c, &logit) in clamped
+        .iter_mut()
+        .zip(prediction.bit_logits.iter())
+        .take(BITMASK_BITS)
+    {
+        let w = logit.clamp(-1.0, 1.0);
+        *c = w;
         total_w += w;
     }
 

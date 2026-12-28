@@ -27,12 +27,11 @@ fn read_vm_rss_kb() -> u64 {
         return 0;
     };
     for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            if let Some(kb_str) = rest.split_whitespace().next() {
-                if let Ok(kb) = kb_str.parse::<u64>() {
-                    return kb;
-                }
-            }
+        if let Some(rest) = line.strip_prefix("VmRSS:")
+            && let Some(kb_str) = rest.split_whitespace().next()
+            && let Ok(kb) = kb_str.parse::<u64>()
+        {
+            return kb;
         }
     }
     0
@@ -51,11 +50,11 @@ fn tokenize_corpus(tok: &mut HybridTokenizer, lines: &[String]) -> (Vec<Vec<Reso
     let mut seqs = Vec::with_capacity(lines.len());
     let mut total_tokens = 0usize;
     for line in lines {
-        if let Ok(tokens) = tok.tokenize("en", line) {
-            if tokens.len() >= 4 {
-                total_tokens += tokens.len();
-                seqs.push(tokens);
-            }
+        if let Ok(tokens) = tok.tokenize("en", line)
+            && tokens.len() >= 4
+        {
+            total_tokens += tokens.len();
+            seqs.push(tokens);
         }
     }
     (seqs, total_tokens)
@@ -357,7 +356,7 @@ fn main() {
             epoch_batches += 1;
             processed_tokens += batch_tokens as u64;
 
-            if rep.step % 10 == 0 || rep.step == 1 {
+            if rep.step.is_multiple_of(10) || rep.step == 1 {
                 let rss = read_vm_rss_kb();
                 peak_rss_kb = peak_rss_kb.max(rss);
                 let elapsed = t_train.elapsed().as_secs_f64().max(1e-6);
@@ -423,7 +422,7 @@ fn main() {
             epoch_batches += 1;
             processed_tokens += batch_tokens as u64;
 
-            if rep.step % 10 == 0 {
+            if rep.step.is_multiple_of(10) {
                 let rss = read_vm_rss_kb();
                 peak_rss_kb = peak_rss_kb.max(rss);
                 let elapsed = t_train.elapsed().as_secs_f64().max(1e-6);

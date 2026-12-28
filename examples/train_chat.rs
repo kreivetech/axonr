@@ -170,29 +170,28 @@ fn evaluate_heldout(
             }
 
             // Sample top-1 subcategory & exact term accuracy every 4th token for fast eval
-            if count % 4 == 0
+            if count.is_multiple_of(4)
                 && let Ok(dec) = decode_prediction(&pred, lexicon, "en")
+                && dec.subcategory == target.subcategory
             {
-                if dec.subcategory == target.subcategory {
-                    correct_subcat += 1;
-                    if let Some(table) = lexicon.decode_table("en", target.subcategory) {
-                        let pos = table.partition_point(|(r, _)| *r < target.coord);
-                        let nearest_tgt = if pos == 0 {
-                            table.first().map(|(_, s)| s.as_str())
-                        } else if pos >= table.len() {
-                            table.last().map(|(_, s)| s.as_str())
+                correct_subcat += 1;
+                if let Some(table) = lexicon.decode_table("en", target.subcategory) {
+                    let pos = table.partition_point(|(r, _)| *r < target.coord);
+                    let nearest_tgt = if pos == 0 {
+                        table.first().map(|(_, s)| s.as_str())
+                    } else if pos >= table.len() {
+                        table.last().map(|(_, s)| s.as_str())
+                    } else {
+                        let l = &table[pos - 1];
+                        let r = &table[pos];
+                        if (target.coord - l.0).abs() <= (r.0 - target.coord).abs() {
+                            Some(l.1.as_str())
                         } else {
-                            let l = &table[pos - 1];
-                            let r = &table[pos];
-                            if (target.coord - l.0).abs() <= (r.0 - target.coord).abs() {
-                                Some(l.1.as_str())
-                            } else {
-                                Some(r.1.as_str())
-                            }
-                        };
-                        if nearest_tgt == Some(dec.term.as_str()) {
-                            correct_term += 1;
+                            Some(r.1.as_str())
                         }
+                    };
+                    if nearest_tgt == Some(dec.term.as_str()) {
+                        correct_term += 1;
                     }
                 }
             }
@@ -603,7 +602,7 @@ fn main() {
             ep_batches += 1;
             processed_tokens += batch_tokens as u64;
 
-            if rep.step % 25 == 0 || rep.step == 1 {
+            if rep.step.is_multiple_of(25) || rep.step == 1 {
                 let rss = read_vm_rss_kb();
                 let elapsed = t_train.elapsed().as_secs_f64().max(1e-6);
                 let tps = processed_tokens as f64 / elapsed;
@@ -624,7 +623,7 @@ fn main() {
                     tps
                 );
                 let _ = train_csv.flush();
-                if rep.step % 100 == 0 || rep.step == 1 {
+                if rep.step.is_multiple_of(100) || rep.step == 1 {
                     println!(
                         "[Stage A ep {epoch}/{epochs_a} step {}] loss={:.4} (bit={:.4}, r={:.4}) | lr={:.5} | {:.0} tok/s | VmRSS={:.1} MB | {:.1}s",
                         rep.step,
@@ -639,7 +638,7 @@ fn main() {
                 }
             }
 
-            if rep.step % eval_every == 0 {
+            if rep.step.is_multiple_of(eval_every) {
                 let (_, _, improved) = run_eval_and_checkpoint(
                     "stage_a",
                     epoch,
@@ -716,7 +715,7 @@ fn main() {
             ep_batches += 1;
             processed_tokens += batch_tokens as u64;
 
-            if rep.step % 25 == 0 {
+            if rep.step.is_multiple_of(25) {
                 let rss = read_vm_rss_kb();
                 let elapsed = t_train.elapsed().as_secs_f64().max(1e-6);
                 let tps = processed_tokens as f64 / elapsed;
@@ -737,7 +736,7 @@ fn main() {
                     tps
                 );
                 let _ = train_csv.flush();
-                if rep.step % 100 == 0 {
+                if rep.step.is_multiple_of(100) {
                     println!(
                         "[Stage B ep {epoch}/{epochs_b} step {}] loss={:.4} (bit={:.4}, r={:.4}) | lr={:.5} | {:.0} tok/s | VmRSS={:.1} MB | {:.1}s",
                         rep.step,
@@ -752,7 +751,7 @@ fn main() {
                 }
             }
 
-            if rep.step % eval_every == 0 {
+            if rep.step.is_multiple_of(eval_every) {
                 let (_, _, improved) = run_eval_and_checkpoint(
                     "stage_b",
                     epoch,

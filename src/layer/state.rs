@@ -191,11 +191,11 @@ impl LayerState {
         let evicted_energy = self.slots[evict_idx].energy;
         let prev_slot = self.slots[evict_idx].state.clone();
 
-        for j in 0..self.half_dim {
-            let g_curr = dequantize_i16(self.global[j]);
-            let m_evict = dequantize_i16(prev_slot[j]);
+        for (g_slot, &p_slot) in self.global.iter_mut().zip(prev_slot.iter()).take(self.half_dim) {
+            let g_curr = dequantize_i16(*g_slot);
+            let m_evict = dequantize_i16(p_slot);
             let absorbed = (g_curr + evicted_energy * m_evict).clamp(-1.0, 1.0);
-            self.global[j] = quantize_i16(absorbed)?;
+            *g_slot = quantize_i16(absorbed)?;
         }
 
         self.write_fresh_slot(evict_idx, sense, z_t)?;

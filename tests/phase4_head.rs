@@ -243,9 +243,7 @@ fn bipolar_margin_decoding_respects_confidence_and_damps_repetition() {
     // while 4 other bits (2 and 32,33,34) have tiny uncertain noise (+0.02/-0.02) favoring mask_b.
     // Hard binarization would pick mask_b (4 vs 2 bits), but bipolar margin picks mask_a!
     let mut bit_logits = [-1.0f32; BITMASK_BITS];
-    for i in 0..32 {
-        bit_logits[i] = 1.0;
-    }
+    bit_logits[..32].fill(1.0);
     bit_logits[2] = -0.02;
     bit_logits[32] = 0.02;
     bit_logits[33] = 0.02;

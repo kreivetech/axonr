@@ -94,9 +94,9 @@ fn read_context_inner(
             let w = if let Some(x2) = x2_opt {
                 let mut dot = 0.0f32;
                 let mut slot_sq = 0.0f32;
-                for j in 0..half_dim {
-                    let s = dequantize_i16(slot.state[j]);
-                    dot += x2[j] * s;
+                for (&x2_j, &slot_q) in x2.iter().zip(slot.state.iter()).take(half_dim) {
+                    let s = dequantize_i16(slot_q);
+                    dot += x2_j * s;
                     slot_sq += s * s;
                 }
                 let denom = x2_norm * slot_sq.sqrt() + 1e-6;
@@ -119,8 +119,8 @@ fn read_context_inner(
     let slots = state.slots();
     for &(k, w) in &candidates {
         z_ctx += w;
-        for j in 0..half_dim {
-            out_ctx[j] += w * dequantize_i16(slots[k].state[j]);
+        for (out_j, &slot_q) in out_ctx.iter_mut().zip(slots[k].state.iter()).take(half_dim) {
+            *out_j += w * dequantize_i16(slot_q);
         }
     }
 
