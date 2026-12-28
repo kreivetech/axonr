@@ -64,7 +64,7 @@ pub fn read_context_with_content(
     read_context_inner(state, sense, Some(x2), lambda, out_ctx)
 }
 
-const MAX_READ_SLOTS: usize = 6;
+const MAX_READ_SLOTS: usize = 4;
 
 fn read_context_inner(
     state: &LayerState,
@@ -84,18 +84,24 @@ fn read_context_inner(
     }
 
     let mut candidates: Vec<(usize, f32)> = Vec::new();
-    let inv_sqrt_d = 1.0 / (half_dim as f32).sqrt();
+    let x2_norm = x2_opt
+        .map(|x2| x2.iter().map(|v| v * v).sum::<f32>().sqrt())
+        .unwrap_or(0.0);
 
     for (k, slot) in state.slots().iter().enumerate() {
         let base_w = slot_affinity(sense, slot, lambda);
         if base_w > 0.0 {
             let w = if let Some(x2) = x2_opt {
                 let mut dot = 0.0f32;
+                let mut slot_sq = 0.0f32;
                 for j in 0..half_dim {
-                    dot += x2[j] * dequantize_i16(slot.state[j]);
+                    let s = dequantize_i16(slot.state[j]);
+                    dot += x2[j] * s;
+                    slot_sq += s * s;
                 }
-                let scaled = dot * inv_sqrt_d;
-                let gate = 0.5 + 0.5 * (scaled / (1.0 + scaled.abs()));
+                let denom = x2_norm * slot_sq.sqrt() + 1e-6;
+                let cos_sim = (dot / denom).clamp(-1.0, 1.0);
+                let gate = 0.5 + 0.5 * cos_sim;
                 base_w * gate * gate
             } else {
                 base_w

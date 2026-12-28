@@ -28,10 +28,14 @@ pub struct HeadPrediction {
 /// Gradient accumulator matching all trainable parameters of [`CrossHead`].
 #[derive(Debug, Clone)]
 pub struct HeadGrads {
-    /// Gradient for 2-layer hidden mixing matrix `W_mix` (`d x d`, row-major).
+    /// Gradient for 1st residual mixing matrix `W_mix` (`d x d`, row-major).
     pub d_w_mix: Vec<f32>,
-    /// Gradient for 2-layer hidden mixing bias `b_mix` (`d`).
+    /// Gradient for 1st residual mixing bias `b_mix` (`d`).
     pub d_b_mix: Vec<f32>,
+    /// Gradient for 2nd residual mixing matrix `W_mix2` (`d x d`, row-major).
+    pub d_w_mix2: Vec<f32>,
+    /// Gradient for 2nd residual mixing bias `b_mix2` (`d`).
+    pub d_b_mix2: Vec<f32>,
     /// Gradient for `W_bit` (`64 x d`, row-major).
     pub d_w_bit: Vec<f32>,
     /// Gradient for `d_bit` (`64`).
@@ -52,6 +56,8 @@ impl HeadGrads {
         Self {
             d_w_mix: vec![0.0; dim * dim],
             d_b_mix: vec![0.0; dim],
+            d_w_mix2: vec![0.0; dim * dim],
+            d_b_mix2: vec![0.0; dim],
             d_w_bit: vec![0.0; BITMASK_BITS * dim],
             d_d_bit: [0.0; BITMASK_BITS],
             d_w_r: vec![0.0; dim],
@@ -65,6 +71,8 @@ impl HeadGrads {
     pub fn zero_out(&mut self) {
         self.d_w_mix.fill(0.0);
         self.d_b_mix.fill(0.0);
+        self.d_w_mix2.fill(0.0);
+        self.d_b_mix2.fill(0.0);
         self.d_w_bit.fill(0.0);
         self.d_d_bit.fill(0.0);
         self.d_w_r.fill(0.0);
@@ -74,15 +82,19 @@ impl HeadGrads {
     }
 }
 
-/// Compact 2-layer non-linear 66-D cross projection (`h = y + softsign(W_mix y + b_mix)`)
-/// mapping `y_t in R^d` to `(p_bit, p_r, p_space)`.
+/// Compact 3-layer non-linear 66-D cross projection (`h1 = y + softsign(W_mix y + b_mix)`,
+/// `h2 = h1 + softsign(W_mix2 h1 + b_mix2)`) mapping `y_t in R^d` to `(p_bit, p_r, p_space)`.
 #[derive(Debug, Clone)]
 pub struct CrossHead {
     dim: usize,
-    /// 2-layer residual mixing matrix `W_mix` stored row-major (`dim x dim`).
+    /// 1st residual mixing matrix `W_mix` stored row-major (`dim x dim`).
     pub w_mix: Vec<f32>,
-    /// 2-layer residual mixing bias `b_mix` (`dim`).
+    /// 1st residual mixing bias `b_mix` (`dim`).
     pub b_mix: Vec<f32>,
+    /// 2nd residual mixing matrix `W_mix2` stored row-major (`dim x dim`).
+    pub w_mix2: Vec<f32>,
+    /// 2nd residual mixing bias `b_mix2` (`dim`).
+    pub b_mix2: Vec<f32>,
     /// `W_bit` stored row-major (`64 x dim`).
     pub w_bit: Vec<f32>,
     /// Bitmask bias vector `d_bit` (`64`).
@@ -106,8 +118,12 @@ impl CrossHead {
 
         let mut rng = SplitMix64::new(seed);
         let scale = 0.5 / (dim as f32).sqrt();
+        let mix_scale = 0.25 / (dim as f32).sqrt();
         let w_mix = (0..dim * dim)
-            .map(|_| rng.next_signed() * (0.25 / (dim as f32).sqrt()))
+            .map(|_| rng.next_signed() * mix_scale)
+            .collect();
+        let w_mix2 = (0..dim * dim)
+            .map(|_| rng.next_signed() * mix_scale)
             .collect();
         let w_bit = (0..BITMASK_BITS * dim)
             .map(|_| rng.next_signed() * scale)
@@ -119,6 +135,8 @@ impl CrossHead {
             dim,
             w_mix,
             b_mix: vec![0.0; dim],
+            w_mix2,
+            b_mix2: vec![0.0; dim],
             w_bit,
             d_bit: [0.0; BITMASK_BITS],
             w_r,
@@ -135,7 +153,7 @@ impl CrossHead {
 
     /// Returns total number of scalar trainable parameters.
     pub const fn param_count(&self) -> usize {
-        self.dim * self.dim + self.dim + (BITMASK_BITS + 2) * self.dim + BITMASK_BITS + 2
+        2 * (self.dim * self.dim + self.dim) + (BITMASK_BITS + 2) * self.dim + BITMASK_BITS + 2
     }
 
     #[inline]
@@ -143,16 +161,26 @@ impl CrossHead {
         &self,
         y: &[f32],
         backend: &dyn ComputeBackend,
-    ) -> Result<(Vec<f32>, Vec<f32>)> {
-        let mut pre = vec![0.0f32; self.dim];
-        backend.matvec(&self.w_mix, self.dim, self.dim, y, &mut pre)?;
-        let mut h = vec![0.0f32; self.dim];
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let mut pre1 = vec![0.0f32; self.dim];
+        backend.matvec(&self.w_mix, self.dim, self.dim, y, &mut pre1)?;
+        let mut h1 = vec![0.0f32; self.dim];
         for j in 0..self.dim {
-            let p = pre[j] + self.b_mix[j];
-            pre[j] = p;
-            h[j] = y[j] + p / (1.0 + p.abs());
+            let p = pre1[j] + self.b_mix[j];
+            pre1[j] = p;
+            h1[j] = y[j] + p / (1.0 + p.abs());
         }
-        Ok((pre, h))
+
+        let mut pre2 = vec![0.0f32; self.dim];
+        backend.matvec(&self.w_mix2, self.dim, self.dim, &h1, &mut pre2)?;
+        let mut h2 = vec![0.0f32; self.dim];
+        for j in 0..self.dim {
+            let p = pre2[j] + self.b_mix2[j];
+            pre2[j] = p;
+            h2[j] = h1[j] + p / (1.0 + p.abs());
+        }
+
+        Ok((pre1, h1, pre2, h2))
     }
 
     /// Projects `y_t` (`d`) into the 66-D prediction `(p_bit, p_r, p_space)` on CPU.
@@ -170,7 +198,7 @@ impl CrossHead {
             return Err(AxonError::new(ErrorCode::DimensionMismatch));
         }
 
-        let (_, h) = self.compute_hidden(y, backend)?;
+        let (_, _, _, h) = self.compute_hidden(y, backend)?;
         let mut bit_logits = [0.0f32; BITMASK_BITS];
         backend.matvec(&self.w_bit, BITMASK_BITS, self.dim, &h, &mut bit_logits)?;
         for i in 0..BITMASK_BITS {
@@ -239,51 +267,67 @@ impl CrossHead {
             || grads.d_w_space.len() != self.dim
             || grads.d_w_mix.len() != self.dim * self.dim
             || grads.d_b_mix.len() != self.dim
+            || grads.d_w_mix2.len() != self.dim * self.dim
+            || grads.d_b_mix2.len() != self.dim
         {
             return Err(AxonError::new(ErrorCode::DimensionMismatch));
         }
 
-        let (pre, h) = self.compute_hidden(y, backend)?;
+        let (pre1, h1, pre2, h2) = self.compute_hidden(y, backend)?;
 
         for i in 0..BITMASK_BITS {
             grads.d_d_bit[i] += d_p_bit[i];
         }
 
-        backend.accumulate_outer(&mut grads.d_w_bit, d_p_bit, &h)?;
-        let mut dh = vec![0.0f32; self.dim];
-        backend.matvec_transpose(&self.w_bit, BITMASK_BITS, self.dim, d_p_bit, &mut dh)?;
+        backend.accumulate_outer(&mut grads.d_w_bit, d_p_bit, &h2)?;
+        let mut dh2 = vec![0.0f32; self.dim];
+        backend.matvec_transpose(&self.w_bit, BITMASK_BITS, self.dim, d_p_bit, &mut dh2)?;
 
         grads.d_d_r += d_p_r;
         if d_p_r != 0.0 {
             for j in 0..self.dim {
-                grads.d_w_r[j] += d_p_r * h[j];
-                dh[j] += self.w_r[j] * d_p_r;
+                grads.d_w_r[j] += d_p_r * h2[j];
+                dh2[j] += self.w_r[j] * d_p_r;
             }
         }
 
         grads.d_d_space += d_p_space;
         if d_p_space != 0.0 {
             for j in 0..self.dim {
-                grads.d_w_space[j] += d_p_space * h[j];
-                dh[j] += self.w_space[j] * d_p_space;
+                grads.d_w_space[j] += d_p_space * h2[j];
+                dh2[j] += self.w_space[j] * d_p_space;
             }
         }
 
-        let mut d_pre = vec![0.0f32; self.dim];
+        let mut d_pre2 = vec![0.0f32; self.dim];
         for j in 0..self.dim {
-            let denom = 1.0 + pre[j].abs();
-            let dp = dh[j] / (denom * denom);
-            d_pre[j] = dp;
-            grads.d_b_mix[j] += dp;
+            let denom = 1.0 + pre2[j].abs();
+            let dp = dh2[j] / (denom * denom);
+            d_pre2[j] = dp;
+            grads.d_b_mix2[j] += dp;
         }
-        backend.accumulate_outer(&mut grads.d_w_mix, &d_pre, y)?;
-        let mut dy_mix = vec![0.0f32; self.dim];
-        backend.matvec_transpose(&self.w_mix, self.dim, self.dim, &d_pre, &mut dy_mix)?;
+        backend.accumulate_outer(&mut grads.d_w_mix2, &d_pre2, &h1)?;
+        let mut dh1 = vec![0.0f32; self.dim];
+        backend.matvec_transpose(&self.w_mix2, self.dim, self.dim, &d_pre2, &mut dh1)?;
         for j in 0..self.dim {
-            dh[j] += dy_mix[j];
+            dh1[j] += dh2[j];
         }
 
-        Ok(dh)
+        let mut d_pre1 = vec![0.0f32; self.dim];
+        for j in 0..self.dim {
+            let denom = 1.0 + pre1[j].abs();
+            let dp = dh1[j] / (denom * denom);
+            d_pre1[j] = dp;
+            grads.d_b_mix[j] += dp;
+        }
+        backend.accumulate_outer(&mut grads.d_w_mix, &d_pre1, y)?;
+        let mut dy_mix = vec![0.0f32; self.dim];
+        backend.matvec_transpose(&self.w_mix, self.dim, self.dim, &d_pre1, &mut dy_mix)?;
+        for j in 0..self.dim {
+            dh1[j] += dy_mix[j];
+        }
+
+        Ok(dh1)
     }
 }
 

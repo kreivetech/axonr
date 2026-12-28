@@ -214,6 +214,8 @@ impl LayerOptimState {
 struct HeadOptimState {
     w_mix: FactoredMatrixState,
     b_mix: VectorRmsState,
+    w_mix2: FactoredMatrixState,
+    b_mix2: VectorRmsState,
     w_bit: FactoredMatrixState,
     d_bit: VectorRmsState,
     w_r: VectorRmsState,
@@ -227,6 +229,8 @@ impl HeadOptimState {
         Ok(Self {
             w_mix: FactoredMatrixState::new(dim, dim)?,
             b_mix: VectorRmsState::new(dim),
+            w_mix2: FactoredMatrixState::new(dim, dim)?,
+            b_mix2: VectorRmsState::new(dim),
             w_bit: FactoredMatrixState::new(BITMASK_BITS, dim)?,
             d_bit: VectorRmsState::new(BITMASK_BITS),
             w_r: VectorRmsState::new(dim),
@@ -240,6 +244,9 @@ impl HeadOptimState {
         self.w_mix.step(&mut head.w_mix, &grads.d_w_mix, cfg)?;
         self.b_mix
             .step(&mut head.b_mix, &grads.d_b_mix, cfg, None)?;
+        self.w_mix2.step(&mut head.w_mix2, &grads.d_w_mix2, cfg)?;
+        self.b_mix2
+            .step(&mut head.b_mix2, &grads.d_b_mix2, cfg, None)?;
         self.w_bit.step(&mut head.w_bit, &grads.d_w_bit, cfg)?;
         self.d_bit.step(&mut head.d_bit, &grads.d_d_bit, cfg, None)?;
         self.w_r.step(&mut head.w_r, &grads.d_w_r, cfg, None)?;
