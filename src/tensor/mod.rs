@@ -174,7 +174,7 @@ impl InitialTensorEncoder {
     }
 }
 
-const CONTEXT_BUCKETS: f32 = 32.0;
+const CONTEXT_BUCKETS: f32 = 64.0;
 
 #[inline]
 fn apply_context_to_base(context_id: f32, context_weight: f32, base: &mut [f32]) -> Result<()> {

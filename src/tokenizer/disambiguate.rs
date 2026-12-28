@@ -180,7 +180,8 @@ impl CausalContextTracker {
         }
         let mean_prox = prox_sum / (self.history.len() as f32);
         let joint_prox = 0.5 * mean_prox + 0.5 * prox_max;
-        let ctx_id = (0.45 * self.topic_ema
+        let spread_topic = ((self.topic_ema - 0.5) * 3.0 + 0.5).clamp(0.0, 0.999_999);
+        let ctx_id = (0.45 * spread_topic
             + 0.25 * joint_prox
             + 0.15 * self.fast_ema
             + 0.15 * anchor_spread)
