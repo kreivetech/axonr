@@ -52,6 +52,16 @@ pub struct HardwareInfo {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HardwareDetector;
 
+/// Computes a dynamic cache entry budget from host RAM, reserving at least 1024 MiB
+/// free for the OS and allocating 25% of the remaining RAM to the caller's cache.
+pub fn dynamic_cache_entry_budget(bytes_per_entry: usize) -> usize {
+    let ram_mb = HardwareDetector::new().detect_system().ram_total_mb;
+    let entry_bytes = bytes_per_entry.max(64) as u64;
+    let usable_mb = ram_mb.saturating_sub(1024).max(64);
+    let budget_bytes = (usable_mb * 1024 * 1024) / 4;
+    (budget_bytes / entry_bytes).max(1) as usize
+}
+
 impl HardwareDetector {
     /// Creates a new [`HardwareDetector`].
     pub const fn new() -> Self {

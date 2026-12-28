@@ -9,6 +9,7 @@ pub mod synthesis;
 
 use std::collections::HashMap;
 
+use crate::backend::hardware::dynamic_cache_entry_budget;
 use crate::config::{BITMASK_BITS, ModelConfig};
 use crate::error::{AxonError, ErrorCode, Result};
 use crate::tokenizer::{ResolvedToken, SenseCoord};
@@ -23,19 +24,18 @@ pub use synthesis::{
     chebyshev_basis, synthesize_base, synthesize_base_into, unpack_bitmask_bipolar,
 };
 
-const MAX_BASE_CACHE_ENTRIES: usize = 8_192;
-
 /// High-level Phase 2 orchestrator transforming Phase 1 [`ResolvedToken`] sequences
 /// into initial model tensors `X` of shape `(T, d)` and computing sparse gradients
 /// without storing intermediate activations.
 ///
-/// Maintains a bounded `O(1)` base-tensor cache (`h_t`) keyed by `(bitmask, r_bits)` so
+/// Maintains a dynamic `O(1)` base-tensor cache (`h_t`) keyed by `(bitmask, r_bits)` so
 /// repeated tokens (such as whitespace, punctuation, and frequent words) never recompute
-/// bipolar unpacking or Chebyshev polynomials.
+/// bipolar unpacking or Chebyshev polynomials, sized automatically from available host RAM.
 #[derive(Debug, Clone)]
 pub struct InitialTensorEncoder {
     modulation: AffineModulation,
     base_cache: HashMap<(u64, u32), Vec<f32>>,
+    max_base_cache_entries: usize,
 }
 
 impl InitialTensorEncoder {
@@ -46,19 +46,23 @@ impl InitialTensorEncoder {
         initial_subcategories: usize,
     ) -> Result<Self> {
         config.validate()?;
+        let dim = config.model_dim();
         let modulation =
-            AffineModulation::new(config.model_dim(), initial_categories, initial_subcategories)?;
+            AffineModulation::new(dim, initial_categories, initial_subcategories)?;
         Ok(Self {
             modulation,
             base_cache: HashMap::new(),
+            max_base_cache_entries: dynamic_cache_entry_budget(dim * 4 + 64),
         })
     }
 
     /// Reconstructs an encoder directly from a pre-loaded [`AffineModulation`].
     pub fn from_modulation(modulation: AffineModulation) -> Self {
+        let dim = modulation.dim();
         Self {
             modulation,
             base_cache: HashMap::new(),
+            max_base_cache_entries: dynamic_cache_entry_budget(dim * 4 + 64),
         }
     }
 
@@ -90,14 +94,9 @@ impl InitialTensorEncoder {
         let key = base_cache_key(&token.coord);
 
         if let Some(cached_base) = self.base_cache.get(&key) {
-            if token.context_id > 0.0 || token.context_mask != 0 {
+            if token.context_id != 0 {
                 let mut base = cached_base.clone();
-                apply_context_to_base(
-                    token.context_id,
-                    token.context_mask,
-                    token.context_weight,
-                    &mut base,
-                )?;
+                apply_context_to_base(token.context_id, token.context_weight, &mut base)?;
                 self.modulation
                     .forward_from_base(&token.coord, &base, &mut x)?;
             } else {
@@ -109,16 +108,11 @@ impl InitialTensorEncoder {
 
         let mut base = vec![0.0f32; dim];
         synthesize_base_into(&token.coord, &mut base)?;
-        if self.base_cache.len() < MAX_BASE_CACHE_ENTRIES {
+        if self.base_cache.len() < self.max_base_cache_entries {
             self.base_cache.insert(key, base.clone());
         }
-        if token.context_id > 0.0 || token.context_mask != 0 {
-            apply_context_to_base(
-                token.context_id,
-                token.context_mask,
-                token.context_weight,
-                &mut base,
-            )?;
+        if token.context_id != 0 {
+            apply_context_to_base(token.context_id, token.context_weight, &mut base)?;
         }
         self.modulation
             .forward_from_base(&token.coord, &base, &mut x)?;
@@ -164,27 +158,17 @@ impl InitialTensorEncoder {
         for (tok, dx) in tokens.iter().zip(d_xs.iter()) {
             let key = base_cache_key(&tok.coord);
             if let Some(cached_base) = self.base_cache.get(&key) {
-                if tok.context_id > 0.0 || tok.context_mask != 0 {
+                if tok.context_id != 0 {
                     base_buf.copy_from_slice(cached_base);
-                    apply_context_to_base(
-                        tok.context_id,
-                        tok.context_mask,
-                        tok.context_weight,
-                        &mut base_buf,
-                    )?;
+                    apply_context_to_base(tok.context_id, tok.context_weight, &mut base_buf)?;
                     grads.accumulate_token_from_base(&tok.coord, &base_buf, dx)?;
                 } else {
                     grads.accumulate_token_from_base(&tok.coord, cached_base, dx)?;
                 }
             } else {
                 synthesize_base_into(&tok.coord, &mut base_buf)?;
-                if tok.context_id > 0.0 || tok.context_mask != 0 {
-                    apply_context_to_base(
-                        tok.context_id,
-                        tok.context_mask,
-                        tok.context_weight,
-                        &mut base_buf,
-                    )?;
+                if tok.context_id != 0 {
+                    apply_context_to_base(tok.context_id, tok.context_weight, &mut base_buf)?;
                 }
                 grads.accumulate_token_from_base(&tok.coord, &base_buf, dx)?;
             }
@@ -194,63 +178,19 @@ impl InitialTensorEncoder {
     }
 }
 
-const CONTEXT_BUCKETS: f32 = 64.0;
-
 #[inline]
-fn apply_context_to_base(
-    context_id: f32,
-    context_mask: u64,
-    context_weight: f32,
-    base: &mut [f32],
-) -> Result<()> {
-    if context_weight <= 0.0 || base.len() <= BITMASK_BITS {
+fn apply_context_to_base(context_id: u64, context_weight: f32, base: &mut [f32]) -> Result<()> {
+    if context_id == 0 || context_weight <= 0.0 || base.len() <= BITMASK_BITS {
         return Ok(());
     }
-
-    if context_mask != 0 {
-        // Gentle +/- 0.5 * context_weight shift preserves every token bit's sign while embedding
-        // the 64-bit causal SimHash topic signature directly into base[0..64].
-        let mask_delta = 0.5 * context_weight;
-        for (b, slot) in base[..BITMASK_BITS].iter_mut().enumerate() {
-            let bit_sign = if ((context_mask >> b) & 1) == 1 {
-                1.0f32
-            } else {
-                -1.0f32
-            };
-            *slot = (*slot + mask_delta * bit_sign).clamp(-1.0, 1.0);
-        }
-    }
-
-    if context_id <= 0.0 {
-        return Ok(());
-    }
-    let clamped = context_id.clamp(0.0, 0.999_999);
-    let bucket_center = (((clamped * CONTEXT_BUCKETS).floor() + 0.5) / CONTEXT_BUCKETS).clamp(0.0, 0.999_999);
-
-    let z_ctx = 2.0 * clamped - 1.0;
-    let two_z_ctx = 2.0 * z_ctx;
-    let mut ctx_p2 = 1.0f32;
-    let mut ctx_p1 = z_ctx;
-
-    let z_cat = 2.0 * bucket_center - 1.0;
-    let two_z_cat = 2.0 * z_cat;
-    let mut cat_p2 = 1.0f32;
-    let mut cat_p1 = z_cat;
-
+    // Keep base[0..64] pure for the token's own bitmask; embed all 64 bits of context_id into base[64..].
     for (i, slot) in base[BITMASK_BITS..].iter_mut().enumerate() {
-        let (ctx_val, cat_val) = if i == 0 {
-            (ctx_p1, cat_p1)
+        let bit_sign = if ((context_id >> (i % BITMASK_BITS)) & 1) == 1 {
+            1.0f32
         } else {
-            let c = (two_z_ctx * ctx_p1 - ctx_p2).clamp(-1.0, 1.0);
-            ctx_p2 = ctx_p1;
-            ctx_p1 = c;
-            let b = (two_z_cat * cat_p1 - cat_p2).clamp(-1.0, 1.0);
-            cat_p2 = cat_p1;
-            cat_p1 = b;
-            (c, b)
+            -1.0f32
         };
-        let sig = 0.65 * cat_val + 0.35 * ctx_val;
-        *slot = (*slot + context_weight * sig).clamp(-1.0, 1.0);
+        *slot = (*slot + context_weight * bit_sign).clamp(-1.0, 1.0);
     }
     Ok(())
 }

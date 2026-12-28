@@ -258,13 +258,10 @@ impl AxonModel {
         token: &ResolvedToken,
         backend: &dyn ComputeBackend,
     ) -> Result<HeadPrediction> {
-        let (tracked_ctx, tracked_mask) = session.context_tracker.step_with_mask(&token.coord);
+        let tracked_ctx = session.context_tracker.step(&token.coord);
         let mut tok_with_ctx = *token;
-        if tok_with_ctx.context_id == 0.0 {
+        if tok_with_ctx.context_id == 0 {
             tok_with_ctx.context_id = tracked_ctx;
-        }
-        if tok_with_ctx.context_mask == 0 {
-            tok_with_ctx.context_mask = tracked_mask;
         }
         let x_t = self.encoder.encode_token(&tok_with_ctx)?;
         let y_t = self.stack.forward_token_with_states(

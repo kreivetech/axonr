@@ -52,8 +52,7 @@ fn resolve_position(
             coord: candidates[0].coord,
             confidence: 1.0,
             leading_space: false,
-            context_id: 0.0,
-            context_mask: 0,
+            context_id: 0,
             context_weight: 0.20,
         });
     }
@@ -106,66 +105,43 @@ fn resolve_position(
         coord: candidates[best_idx].coord,
         confidence,
         leading_space: false,
-        context_id: 0.0,
-        context_mask: 0,
+        context_id: 0,
         context_weight: 0.20,
     })
 }
 
-const MAX_CONTEXT_HISTORY: usize = 64;
-
-/// Causal context tracker that anchors to the full prefix (e.g. `User:` prompt),
-/// tracks local phrasing via a fast EMA, and weights each token by its joint
-/// semantic proximity to the active context window.
+/// Causal context tracker maintaining a 64-bit causal SimHash (`context_id: u64`)
+/// via decaying `f64` bit votes over the preceding token sequence.
 #[derive(Debug, Clone)]
 pub struct CausalContextTracker {
-    lambda: f32,
-    anchor_phase: f64,
     anchor_count: usize,
-    topic_ema: f64,
-    fast_ema: f64,
     bit_votes: [f64; 64],
-    history: std::collections::VecDeque<crate::tokenizer::sense::SenseCoord>,
 }
 
 impl CausalContextTracker {
-    /// Creates a new empty tracker using proximity scale separation `lambda`.
-    pub fn new(lambda: f32) -> Self {
+    /// Creates a new empty tracker (`lambda` retained for API compatibility).
+    pub fn new(_lambda: f32) -> Self {
         Self {
-            lambda,
-            anchor_phase: 0.0,
             anchor_count: 0,
-            topic_ema: 0.0,
-            fast_ema: 0.0,
             bit_votes: [0.0; 64],
-            history: std::collections::VecDeque::with_capacity(MAX_CONTEXT_HISTORY),
         }
     }
 
     /// Resets accumulated context state to sequence start.
     pub fn reset(&mut self) {
-        self.anchor_phase = 0.0;
         self.anchor_count = 0;
-        self.topic_ema = 0.0;
-        self.fast_ema = 0.0;
         self.bit_votes = [0.0; 64];
-        self.history.clear();
     }
 
-    /// Computes both the causal `context_id` in `[0.0, 1.0)` and the 64-bit causal
-    /// `context_mask` SimHash for `coord` given all preceding tokens, then updates state.
-    pub fn step_with_mask(&mut self, coord: &crate::tokenizer::sense::SenseCoord) -> (f32, u64) {
-        const GOLDEN: f64 = 0.618_033_988_749_894_9;
-        let sig = coord_signature(coord) as f64;
+    /// Computes the 64-bit causal `context_id` SimHash for `coord` given all
+    /// preceding tokens, then updates the tracker state with `coord`.
+    pub fn step(&mut self, coord: &crate::tokenizer::sense::SenseCoord) -> u64 {
         let mixed_mask = coord.bitmask
             ^ coord
                 .bitmask
                 .rotate_left(((coord.coord * 63.0) as u32) + 1);
         if self.anchor_count == 0 {
-            self.anchor_phase = (sig * GOLDEN).fract();
             self.anchor_count = 1;
-            self.topic_ema = sig;
-            self.fast_ema = sig;
             for (b, vote) in self.bit_votes.iter_mut().enumerate() {
                 let bit_sign = if ((mixed_mask >> b) & 1) == 1 {
                     1.0
@@ -174,47 +150,17 @@ impl CausalContextTracker {
                 };
                 *vote = 0.06 * bit_sign;
             }
-            self.history.push_back(*coord);
-            return (0.0, 0);
+            return 0;
         }
 
-        let mut context_mask = 0u64;
+        let mut context_id = 0u64;
         for (b, &vote) in self.bit_votes.iter().enumerate() {
             if vote > 0.0 {
-                context_mask |= 1u64 << b;
+                context_id |= 1u64 << b;
             }
         }
 
-        let anchor_spread = self.anchor_phase as f32;
-        let mut prox_sum = 0.0f32;
-        let mut prox_max = 0.0f32;
-        for prev in &self.history {
-            let raw_p = proximity(coord, prev, self.lambda);
-            let p = if coord.subcategory == prev.subcategory || self.lambda <= 0.0 {
-                raw_p
-            } else {
-                // Subtract random 32-of-64 bitmask baseline (~0.30) to sharpen cross-subcategory contrast.
-                let norm_j = (raw_p / self.lambda).clamp(0.0, 1.0);
-                self.lambda * ((norm_j - 0.30) / 0.70).clamp(0.0, 1.0)
-            };
-            prox_sum += p;
-            if p > prox_max {
-                prox_max = p;
-            }
-        }
-        let mean_prox = prox_sum / (self.history.len() as f32);
-        let joint_prox = 0.5 * mean_prox + 0.5 * prox_max;
-        let spread_topic = ((self.topic_ema as f32 - 0.5) * 3.0 + 0.5).clamp(0.0, 0.999_999);
-        let ctx_id = (0.45 * spread_topic
-            + 0.25 * joint_prox
-            + 0.15 * (self.fast_ema as f32)
-            + 0.15 * anchor_spread)
-            .clamp(0.0, 0.999_999);
-
-        self.anchor_phase = (self.anchor_phase + sig * GOLDEN).fract();
         self.anchor_count += 1;
-        self.topic_ema = 0.94 * self.topic_ema + 0.06 * sig;
-        self.fast_ema = 0.80 * self.fast_ema + 0.20 * sig;
         for (b, vote) in self.bit_votes.iter_mut().enumerate() {
             let bit_sign = if ((mixed_mask >> b) & 1) == 1 {
                 1.0
@@ -223,36 +169,17 @@ impl CausalContextTracker {
             };
             *vote = 0.94 * *vote + 0.06 * bit_sign;
         }
-        if self.history.len() >= MAX_CONTEXT_HISTORY {
-            self.history.pop_front();
-        }
-        self.history.push_back(*coord);
 
-        (ctx_id, context_mask)
-    }
-
-    /// Computes the causal `context_id` in `[0.0, 1.0)` for `coord` given all
-    /// preceding tokens, then updates the tracker state with `coord`.
-    pub fn step(&mut self, coord: &crate::tokenizer::sense::SenseCoord) -> f32 {
-        self.step_with_mask(coord).0
+        context_id
     }
 }
 
-/// Assigns causal `context_id` values in `[0.0, 1.0)` and 64-bit `context_mask` across `tokens` in place.
+/// Assigns 64-bit causal `context_id` values across `tokens` in place.
 pub fn assign_causal_context(tokens: &mut [ResolvedToken], lambda: f32) {
     let mut tracker = CausalContextTracker::new(lambda);
     for tok in tokens.iter_mut() {
-        let (ctx_id, ctx_mask) = tracker.step_with_mask(&tok.coord);
-        tok.context_id = ctx_id;
-        tok.context_mask = ctx_mask;
+        tok.context_id = tracker.step(&tok.coord);
     }
-}
-
-#[inline]
-fn coord_signature(coord: &crate::tokenizer::sense::SenseCoord) -> f32 {
-    let hash_norm =
-        ((coord.bitmask.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as f32) / 16_777_216.0;
-    (0.5 * coord.coord + 0.5 * hash_norm).clamp(0.0, 0.999_999)
 }
 
 #[inline]

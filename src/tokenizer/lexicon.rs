@@ -36,16 +36,33 @@ pub struct SubcategoryMeta {
 ///
 /// Stores both natural-language words and standard symbols (`_`, `-`, `+`, `(`, `)`, `/`,
 /// `*`, `"`, `'`, `:`, `;`, `!`, `?`, `@`, `#`, `$`, etc.) uniformly as categorized senses.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Lexicon {
     categories: Vec<CategoryMeta>,
     category_by_name: HashMap<String, u16>,
     subcategories: Vec<SubcategoryMeta>,
     subcategory_by_key: HashMap<(u16, String), u16>,
+    subcategory_bit_index: [Vec<u16>; 64],
     entries_by_lang: HashMap<String, HashMap<String, Vec<SenseCandidate>>>,
     deletions_by_lang: HashMap<String, HashMap<String, Vec<String>>>,
     decode_by_lang: HashMap<String, HashMap<u16, Vec<(f32, String)>>>,
     anchor_en_by_sense: HashMap<(String, u16), String>,
+}
+
+impl Default for Lexicon {
+    fn default() -> Self {
+        Self {
+            categories: Vec::new(),
+            category_by_name: HashMap::new(),
+            subcategories: Vec::new(),
+            subcategory_by_key: HashMap::new(),
+            subcategory_bit_index: std::array::from_fn(|_| Vec::new()),
+            entries_by_lang: HashMap::new(),
+            deletions_by_lang: HashMap::new(),
+            decode_by_lang: HashMap::new(),
+            anchor_en_by_sense: HashMap::new(),
+        }
+    }
 }
 
 impl Lexicon {
@@ -171,6 +188,11 @@ impl Lexicon {
         &self.subcategories
     }
 
+    /// Returns the 64-bit inverted index mapping bit position `b` to subcategory IDs.
+    pub(crate) fn subcategory_bit_buckets(&self) -> &[Vec<u16>; 64] {
+        &self.subcategory_bit_index
+    }
+
     /// Returns all registered category metadata entries (indexed by `c`).
     pub fn categories(&self) -> &[CategoryMeta] {
         &self.categories
@@ -235,6 +257,11 @@ impl Lexicon {
             bitmask,
         });
         self.subcategory_by_key.insert(key, id);
+        for (b, bucket) in self.subcategory_bit_index.iter_mut().enumerate() {
+            if ((bitmask >> b) & 1) == 1 {
+                bucket.push(id);
+            }
+        }
         Ok(id)
     }
 

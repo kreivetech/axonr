@@ -13,6 +13,7 @@ use std::path::Path;
 
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::backend::hardware::dynamic_cache_entry_budget;
 use crate::config::ModelConfig;
 use crate::error::{AxonError, ErrorCode, Result};
 
@@ -25,8 +26,6 @@ pub use sense::{ResolvedToken, SenseCandidate, SenseCoord, proximity};
 
 /// Default normalized orthographic similarity acceptance threshold (`tau`).
 pub const DEFAULT_SIMILARITY_THRESHOLD: f32 = 0.75;
-
-const MAX_RESOLVE_CACHE_ENTRIES: usize = 32_768;
 
 /// A single lexical segment produced by [`segment_text`] carrying its structural
 /// `leading_space` flag without duplicating dictionary words or doubling sequence length `T`.
@@ -53,6 +52,7 @@ pub struct HybridTokenizer {
     similarity_threshold: f32,
     ascii_fast_cache: [Option<ResolvedToken>; 128],
     resolve_cache: HashMap<(String, String), Vec<SenseCandidate>>,
+    max_resolve_cache_entries: usize,
 }
 
 impl HybridTokenizer {
@@ -71,6 +71,7 @@ impl HybridTokenizer {
             similarity_threshold,
             ascii_fast_cache,
             resolve_cache: HashMap::new(),
+            max_resolve_cache_entries: dynamic_cache_entry_budget(160),
         })
     }
 
@@ -167,7 +168,7 @@ impl HybridTokenizer {
                         piece.text,
                         self.similarity_threshold,
                     )?;
-                    if self.resolve_cache.len() < MAX_RESOLVE_CACHE_ENTRIES {
+                    if self.resolve_cache.len() < self.max_resolve_cache_entries {
                         self.resolve_cache
                             .insert((lang_norm.clone(), key), resolved.clone());
                     }
@@ -228,8 +229,7 @@ fn build_ascii_fast_cache(lexicon: &Lexicon) -> [Option<ResolvedToken>; 128] {
                 coord: senses[0].coord,
                 confidence: 1.0,
                 leading_space: false,
-                context_id: 0.0,
-                context_mask: 0,
+                context_id: 0,
                 context_weight: 0.20,
             });
         }

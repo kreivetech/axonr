@@ -83,11 +83,9 @@ pub struct ResolvedToken {
     /// Kept outside [`SenseCoord`] so `"water"` and `" water"` always share the exact same
     /// category, subcategory, bitmask, fine coordinate `r`, and cached `h_t`.
     pub leading_space: bool,
-    /// Causal contextual signature in `[0.0, 1.0)` computed from preceding tokens
-    /// and joint proximity to the active context window. `0.0` at sequence start or when unspecified.
-    pub context_id: f32,
-    /// 64-bit causal SimHash topic signature accumulated from preceding tokens (`0` at start or unspecified).
-    pub context_mask: u64,
+    /// 64-bit causal SimHash context identifier accumulated from preceding tokens
+    /// (`0` at sequence start or when unspecified).
+    pub context_id: u64,
     /// Contextual modulation weight applied in Phase 2 (`0.20` default, higher for
     /// short generalist tokens like `"the"`, `"a"`, `"in"`, `"and"`).
     pub context_weight: f32,

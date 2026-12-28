@@ -469,8 +469,49 @@ fn bitmask_jaccard(a: u64, b: u64) -> f32 {
 }
 
 fn find_closest_subcategory(lexicon: &Lexicon, mask: u64) -> Option<(u16, u16, u64, f32)> {
+    let subs = lexicon.subcategories();
+    if subs.is_empty() {
+        return None;
+    }
+
+    if subs.len() <= 256 || mask == 0 {
+        let mut best: Option<(u16, u16, u64, f32)> = None;
+        for sub in subs {
+            let j = bitmask_jaccard(mask, sub.bitmask);
+            let replace = match best {
+                None => true,
+                Some((_, _, _, best_j)) => j > best_j,
+            };
+            if replace {
+                best = Some((sub.id, sub.category, sub.bitmask, j));
+            }
+        }
+        return best;
+    }
+
+    // Use the 64-bit inverted index to score only subcategories sharing high bit overlap.
+    let buckets = lexicon.subcategory_bit_buckets();
+    let mut votes = vec![0u8; subs.len()];
+    let mut max_votes = 0u8;
+    for (b, bucket) in buckets.iter().enumerate() {
+        if ((mask >> b) & 1) == 1 {
+            for &sub_id in bucket {
+                let slot = &mut votes[usize::from(sub_id)];
+                *slot = slot.saturating_add(1);
+                if *slot > max_votes {
+                    max_votes = *slot;
+                }
+            }
+        }
+    }
+
+    let min_votes = max_votes.saturating_sub(6).max(1);
     let mut best: Option<(u16, u16, u64, f32)> = None;
-    for sub in lexicon.subcategories() {
+    for (idx, &v) in votes.iter().enumerate() {
+        if v < min_votes {
+            continue;
+        }
+        let sub = &subs[idx];
         let j = bitmask_jaccard(mask, sub.bitmask);
         let replace = match best {
             None => true,

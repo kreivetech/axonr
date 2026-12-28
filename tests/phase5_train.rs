@@ -157,8 +157,7 @@ fn full_sequence_reverse_scan_propagates_gradients_beyond_sixteen_tokens() {
                 .expect("coord"),
             confidence: 1.0,
             leading_space: t > 0,
-            context_id: 0.0,
-            context_mask: 0,
+            context_id: 0,
             context_weight: 0.20,
         })
         .collect();
@@ -219,8 +218,7 @@ fn short_sequence_and_non_finite_gradient_return_sanitized_errors() {
         coord: SenseCoord::new(0, 0, 0.5, 1).expect("c"),
         confidence: 1.0,
         leading_space: false,
-        context_id: 0.0,
-        context_mask: 0,
+        context_id: 0,
         context_weight: 0.20,
     }];
     let err = trainer
@@ -1012,9 +1010,9 @@ fn zero_dictionary_eval_chat_10_lines_learns_dynamic_answers() {
 
     for (idx, (prompt, _)) in pairs.iter().enumerate() {
         let ptoks = tok.tokenize("en", prompt).expect("prompt");
-        let last_ctx = ptoks.last().map(|t| t.context_id).unwrap_or(0.0);
+        let last_ctx = ptoks.last().map(|t| t.context_id).unwrap_or(0);
         eprintln!(
-            "line {} prompt_tokens={} last_context_id={:.6}",
+            "line {} prompt_tokens={} last_context_id={:#018x}",
             idx + 1,
             ptoks.len(),
             last_ctx

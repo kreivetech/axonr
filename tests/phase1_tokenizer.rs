@@ -900,46 +900,28 @@ fn causal_context_id_distribution_across_diverse_prompts() {
         "user: explain how human spirit rises up against adversity. assistant:",
     ];
 
-    let mut ctx_ids = Vec::with_capacity(prompts.len());
-    let mut ctx_masks = std::collections::HashSet::with_capacity(prompts.len());
-    let mut bucket_counts = [0usize; 64];
+    let mut ctx_ids = std::collections::HashSet::with_capacity(prompts.len());
+    let mut popcnt_sum = 0u32;
     for p in prompts {
         let toks = tok.tokenize("en", p).expect("tokenize prompt");
         let last = toks.last().expect("non-empty");
-        let last_ctx = last.context_id;
-        assert!(
-            (0.0..1.0).contains(&last_ctx),
-            "context_id out of [0, 1): {last_ctx}"
-        );
-        assert_ne!(last.context_mask, 0, "expected non-zero context_mask");
-        let bucket = ((last_ctx * 64.0).floor() as usize).min(63);
-        bucket_counts[bucket] += 1;
-        ctx_ids.push(last_ctx);
-        ctx_masks.insert(last.context_mask);
+        assert_ne!(last.context_id, 0, "expected non-zero u64 context_id");
+        popcnt_sum += last.context_id.count_ones();
+        ctx_ids.insert(last.context_id);
     }
 
-    let min_ctx = ctx_ids.iter().copied().fold(f32::INFINITY, f32::min);
-    let max_ctx = ctx_ids.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mean_ctx = ctx_ids.iter().sum::<f32>() / ctx_ids.len() as f32;
-    let unique_buckets = bucket_counts.iter().filter(|&&c| c > 0).count();
-    let max_bucket_load = bucket_counts.iter().copied().max().unwrap_or(0);
-
+    let mean_bits = popcnt_sum as f32 / prompts.len() as f32;
     println!(
-        "context_id stats (N={}): min={:.4} max={:.4} span={:.4} mean={:.4} unique_buckets_64={}/64 max_collisions_in_bucket={} unique_u64_masks={}/{}",
+        "context_id u64 stats (N={}): unique_u64={}/{} mean_active_bits={:.2}/64",
         prompts.len(),
-        min_ctx,
-        max_ctx,
-        max_ctx - min_ctx,
-        mean_ctx,
-        unique_buckets,
-        max_bucket_load,
-        ctx_masks.len(),
-        prompts.len()
+        ctx_ids.len(),
+        prompts.len(),
+        mean_bits
     );
     assert_eq!(
-        ctx_masks.len(),
+        ctx_ids.len(),
         prompts.len(),
-        "expected all {} prompts to produce unique 64-bit context_mask signatures",
+        "expected all {} prompts to produce unique 64-bit context_id signatures",
         prompts.len()
     );
 
@@ -950,11 +932,10 @@ fn causal_context_id_distribution_across_diverse_prompts() {
         .expect("long");
     assert!(long_seq.len() > short_seq.len());
     for i in 0..short_seq.len() {
-        assert!(
-            (short_seq[i].context_id - long_seq[i].context_id).abs() < 1e-6,
-            "causal invariance violated at token {i}: {} vs {}",
-            short_seq[i].context_id,
-            long_seq[i].context_id
+        assert_eq!(
+            short_seq[i].context_id, long_seq[i].context_id,
+            "causal invariance violated at token {i}: {:#018x} vs {:#018x}",
+            short_seq[i].context_id, long_seq[i].context_id
         );
     }
 
@@ -967,19 +948,8 @@ fn causal_context_id_distribution_across_diverse_prompts() {
         .expect("seq_b");
     let last_a = seq_a.last().expect("last_a").context_id;
     let last_b = seq_b.last().expect("last_b").context_id;
-    assert!(
-        (last_a - last_b).abs() > 1e-3,
-        "expected distinct context_id for shared trailing 'in': {last_a} vs {last_b}"
-    );
-
-    // 3. Reasonable spread across 64 diverse prompts.
-    assert!(
-        max_ctx - min_ctx > 0.15,
-        "expected context_id span > 0.15, got {}",
-        max_ctx - min_ctx
-    );
-    assert!(
-        unique_buckets >= 12,
-        "expected >= 12 unique 64-buckets across 64 prompts, got {unique_buckets}"
+    assert_ne!(
+        last_a, last_b,
+        "expected distinct context_id for shared trailing 'in': {last_a:#018x} vs {last_b:#018x}"
     );
 }
