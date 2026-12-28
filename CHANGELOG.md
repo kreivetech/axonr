@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
+### Added
+- 64-bit causal `context_id: u64` SimHash tracker (`CausalContextTracker`) with `f64` bit-vote accumulators, injecting 64-bit topic context directly into Chebyshev channels `base[64..]` while keeping `base[0..64]` pure for token bitmasks.
+- 64-bit inverted subcategory index (`subcategory_bit_index`) in `Lexicon` for fast candidate filtering in `find_closest_subcategory`.
+- Host-RAM-aware dynamic cache sizing (`dynamic_cache_entry_budget`) reserving at least `1024 MiB` free for the OS in `HybridTokenizer` and `InitialTensorEncoder`.
+- English mathematical specification (`MATHEMATICAL_ARCHITECTURE.md`) at repository root alongside updated `README.md` library usage examples and `SUMMARY.md`.
+
+### Changed
+- Upgraded `LayerState` and `StepTrace` from `i8` to `i16` (`Q_16`) and updated `read_context_inner` to scale-invariant cosine similarity top-4 routing (`MAX_READ_SLOTS = 4`).
+- Added a second residual `softsign` nonlinear block (`w_mix2`, `b_mix2`) to `CrossHead` (`CHECKPOINT_VERSION = 4`, backward-compatible with `v1`-`v3`).
+- Ordered intra-subcategory `r` coordinates by `damerau_levenshtein` edit distance without wrap-around (`proximity_shifted_coord`) and set `R_LOSS_SCALE = 4.0` in hybrid loss.
+- Removed hardcoded punctuation/whitespace defaults and fixed `32_768`/`8_192` cache caps; `AxonModel::new` auto-scales `k_max` for emergent categories.
+- Achieved `10/10` exact matches on the zero-dictionary 10-line dynamic `eval_chat` benchmark.
+
 ## [0.2.1] - 2026-12-25
 
 ### Added
