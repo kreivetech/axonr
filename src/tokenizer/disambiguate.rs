@@ -53,7 +53,7 @@ fn resolve_position(
             confidence: 1.0,
             leading_space: false,
             context_id: 0.0,
-            context_weight: 0.35,
+            context_weight: 0.20,
         });
     }
 
@@ -106,7 +106,7 @@ fn resolve_position(
         confidence,
         leading_space: false,
         context_id: 0.0,
-        context_weight: 0.35,
+        context_weight: 0.20,
     })
 }
 
@@ -120,8 +120,7 @@ pub struct CausalContextTracker {
     lambda: f32,
     anchor_phase: f64,
     anchor_count: usize,
-    topic_x: f32,
-    topic_y: f32,
+    topic_ema: f32,
     fast_ema: f32,
     history: std::collections::VecDeque<crate::tokenizer::sense::SenseCoord>,
 }
@@ -133,8 +132,7 @@ impl CausalContextTracker {
             lambda,
             anchor_phase: 0.0,
             anchor_count: 0,
-            topic_x: 0.0,
-            topic_y: 0.0,
+            topic_ema: 0.0,
             fast_ema: 0.0,
             history: std::collections::VecDeque::with_capacity(MAX_CONTEXT_HISTORY),
         }
@@ -144,8 +142,7 @@ impl CausalContextTracker {
     pub fn reset(&mut self) {
         self.anchor_phase = 0.0;
         self.anchor_count = 0;
-        self.topic_x = 0.0;
-        self.topic_y = 0.0;
+        self.topic_ema = 0.0;
         self.fast_ema = 0.0;
         self.history.clear();
     }
@@ -155,24 +152,15 @@ impl CausalContextTracker {
     pub fn step(&mut self, coord: &crate::tokenizer::sense::SenseCoord) -> f32 {
         const GOLDEN: f64 = 0.618_033_988_749_894_9;
         let sig = coord_signature(coord);
-        let theta = sig * std::f32::consts::TAU;
-        let (sin_t, cos_t) = theta.sin_cos();
         if self.anchor_count == 0 {
             self.anchor_phase = ((sig as f64) * GOLDEN).fract();
             self.anchor_count = 1;
-            self.topic_x = cos_t;
-            self.topic_y = sin_t;
+            self.topic_ema = sig;
             self.fast_ema = sig;
             self.history.push_back(*coord);
             return 0.0;
         }
 
-        let topic_angle = if self.topic_x.abs() < 1e-6 && self.topic_y.abs() < 1e-6 {
-            0.5
-        } else {
-            ((self.topic_y.atan2(self.topic_x) / std::f32::consts::TAU) + 0.5)
-                .clamp(0.0, 0.999_999)
-        };
         let anchor_spread = self.anchor_phase as f32;
         let mut prox_sum = 0.0f32;
         let mut prox_max = 0.0f32;
@@ -192,7 +180,7 @@ impl CausalContextTracker {
         }
         let mean_prox = prox_sum / (self.history.len() as f32);
         let joint_prox = 0.5 * mean_prox + 0.5 * prox_max;
-        let ctx_id = (0.45 * topic_angle
+        let ctx_id = (0.45 * self.topic_ema
             + 0.25 * joint_prox
             + 0.15 * self.fast_ema
             + 0.15 * anchor_spread)
@@ -200,8 +188,7 @@ impl CausalContextTracker {
 
         self.anchor_phase = (self.anchor_phase + (sig as f64) * GOLDEN).fract();
         self.anchor_count += 1;
-        self.topic_x = 0.92 * self.topic_x + 0.08 * cos_t;
-        self.topic_y = 0.92 * self.topic_y + 0.08 * sin_t;
+        self.topic_ema = 0.94 * self.topic_ema + 0.06 * sig;
         self.fast_ema = 0.80 * self.fast_ema + 0.20 * sig;
         if self.history.len() >= MAX_CONTEXT_HISTORY {
             self.history.pop_front();
