@@ -971,8 +971,8 @@ fn zero_dictionary_eval_chat_10_lines_learns_dynamic_answers() {
     assert_eq!(pairs.len(), 10, "expected 10 parsed prompt/answer pairs");
 
     let model_cfg = ModelConfig {
-        chebyshev_order: 64,
-        num_layers: 6,
+        chebyshev_order: 64, // d = 128
+        num_layers: 4,
         rank: 32,
         k_max: 32,
         ..ModelConfig::default()
@@ -1023,13 +1023,42 @@ fn zero_dictionary_eval_chat_10_lines_learns_dynamic_answers() {
     let first = trainer.train_batch(&mut model, &seq_refs).expect("batch 1");
     eprintln!("step=0 mean_loss={:.4}", first.mean_loss);
     let mut last = first;
-    let total_steps = 1200usize;
-    for step in 1..total_steps {
-        let lr = algebraic_lr(3e-2, 1e-3, step as u64, 10, 0.01);
+    let max_steps = 2000usize;
+    let target_loss = 0.002f32;
+    let mut best_loss = first.mean_loss;
+    let mut stagnant_steps = 0usize;
+    for step in 1..max_steps {
+        let lr = algebraic_lr(3e-2, 3e-4, step as u64, 10, 0.015);
         trainer.set_learning_rate(lr).expect("lr");
         last = trainer.train_batch(&mut model, &seq_refs).expect("batch");
-        if step % 100 == 0 || step == total_steps - 1 {
-            eprintln!("step={step} mean_loss={:.4}", last.mean_loss);
+        if last.mean_loss + 2e-4 < best_loss {
+            best_loss = last.mean_loss;
+            stagnant_steps = 0;
+        } else {
+            stagnant_steps += 1;
+        }
+        if step % 50 == 0 || last.mean_loss <= target_loss || step == max_steps - 1 {
+            eprintln!("step={step} mean_loss={:.4} lr={lr:.6}", last.mean_loss);
+        }
+        if step >= 300 && last.mean_loss <= target_loss {
+            break;
+        }
+        if step >= 500 && stagnant_steps >= 200 {
+            eprintln!("plateau stop at step={step} best_loss={best_loss:.4}");
+            break;
+        }
+        if step >= 400 && step % 200 == 0 && last.mean_loss <= 0.010 {
+            let all_match = pairs
+                .iter()
+                .zip(expected_token_counts.iter())
+                .all(|((prompt, expected), &expected_len)| {
+                    generate_multi_token(&mut model, &mut tok, prompt, expected_len)
+                        == expected.to_lowercase()
+                });
+            if all_match {
+                eprintln!("early stop at step={step}: 10/10 exact match!");
+                break;
+            }
         }
     }
 

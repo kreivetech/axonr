@@ -64,6 +64,8 @@ pub fn read_context_with_content(
     read_context_inner(state, sense, Some(x2), lambda, out_ctx)
 }
 
+const MAX_READ_SLOTS: usize = 6;
+
 fn read_context_inner(
     state: &LayerState,
     sense: &SenseCoord,
@@ -81,8 +83,7 @@ fn read_context_inner(
         out_ctx[j] = dequantize_i16(global[j]);
     }
 
-    let mut z_ctx = 1.0f32;
-    let mut active_weights = Vec::new();
+    let mut candidates: Vec<(usize, f32)> = Vec::new();
     let inv_sqrt_d = 1.0 / (half_dim as f32).sqrt();
 
     for (k, slot) in state.slots().iter().enumerate() {
@@ -94,16 +95,26 @@ fn read_context_inner(
                     dot += x2[j] * dequantize_i16(slot.state[j]);
                 }
                 let scaled = dot * inv_sqrt_d;
-                let content_gate = 0.5 + 0.5 * (scaled / (1.0 + scaled.abs()));
-                base_w * content_gate
+                let gate = 0.5 + 0.5 * (scaled / (1.0 + scaled.abs()));
+                base_w * gate * gate
             } else {
                 base_w
             };
-            z_ctx += w;
-            active_weights.push((k, w));
-            for j in 0..half_dim {
-                out_ctx[j] += w * dequantize_i16(slot.state[j]);
-            }
+            candidates.push((k, w));
+        }
+    }
+
+    if x2_opt.is_some() && candidates.len() > MAX_READ_SLOTS {
+        candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        candidates.truncate(MAX_READ_SLOTS);
+    }
+
+    let mut z_ctx = 1.0f32;
+    let slots = state.slots();
+    for &(k, w) in &candidates {
+        z_ctx += w;
+        for j in 0..half_dim {
+            out_ctx[j] += w * dequantize_i16(slots[k].state[j]);
         }
     }
 
@@ -112,5 +123,5 @@ fn read_context_inner(
         *val = (*val * inv_z).clamp(-1.0, 1.0);
     }
 
-    Ok((z_ctx, active_weights))
+    Ok((z_ctx, candidates))
 }
