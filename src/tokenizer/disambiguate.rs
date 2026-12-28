@@ -120,6 +120,7 @@ pub struct CausalContextTracker {
     lambda: f32,
     anchor_phase: f64,
     anchor_count: usize,
+    topic_ema: f32,
     fast_ema: f32,
     history: std::collections::VecDeque<crate::tokenizer::sense::SenseCoord>,
 }
@@ -131,6 +132,7 @@ impl CausalContextTracker {
             lambda,
             anchor_phase: 0.0,
             anchor_count: 0,
+            topic_ema: 0.0,
             fast_ema: 0.0,
             history: std::collections::VecDeque::with_capacity(MAX_CONTEXT_HISTORY),
         }
@@ -140,6 +142,7 @@ impl CausalContextTracker {
     pub fn reset(&mut self) {
         self.anchor_phase = 0.0;
         self.anchor_count = 0;
+        self.topic_ema = 0.0;
         self.fast_ema = 0.0;
         self.history.clear();
     }
@@ -152,6 +155,7 @@ impl CausalContextTracker {
         if self.anchor_count == 0 {
             self.anchor_phase = ((sig as f64) * GOLDEN).fract();
             self.anchor_count = 1;
+            self.topic_ema = sig;
             self.fast_ema = sig;
             self.history.push_back(*coord);
             return 0.0;
@@ -161,7 +165,14 @@ impl CausalContextTracker {
         let mut prox_sum = 0.0f32;
         let mut prox_max = 0.0f32;
         for prev in &self.history {
-            let p = proximity(coord, prev, self.lambda);
+            let raw_p = proximity(coord, prev, self.lambda);
+            let p = if coord.subcategory == prev.subcategory || self.lambda <= 0.0 {
+                raw_p
+            } else {
+                // Subtract random 32-of-64 bitmask baseline (~0.30) to sharpen cross-subcategory contrast.
+                let norm_j = (raw_p / self.lambda).clamp(0.0, 1.0);
+                self.lambda * ((norm_j - 0.30) / 0.70).clamp(0.0, 1.0)
+            };
             prox_sum += p;
             if p > prox_max {
                 prox_max = p;
@@ -169,11 +180,15 @@ impl CausalContextTracker {
         }
         let mean_prox = prox_sum / (self.history.len() as f32);
         let joint_prox = 0.5 * mean_prox + 0.5 * prox_max;
-        let ctx_id = (0.65 * anchor_spread + 0.20 * self.fast_ema + 0.15 * joint_prox)
+        let ctx_id = (0.45 * self.topic_ema
+            + 0.25 * joint_prox
+            + 0.15 * self.fast_ema
+            + 0.15 * anchor_spread)
             .clamp(0.0, 0.999_999);
 
         self.anchor_phase = (self.anchor_phase + (sig as f64) * GOLDEN).fract();
         self.anchor_count += 1;
+        self.topic_ema = 0.94 * self.topic_ema + 0.06 * sig;
         self.fast_ema = 0.80 * self.fast_ema + 0.20 * sig;
         if self.history.len() >= MAX_CONTEXT_HISTORY {
             self.history.pop_front();
