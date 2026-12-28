@@ -90,9 +90,14 @@ impl InitialTensorEncoder {
         let key = base_cache_key(&token.coord);
 
         if let Some(cached_base) = self.base_cache.get(&key) {
-            if token.context_id > 0.0 {
+            if token.context_id > 0.0 || token.context_mask != 0 {
                 let mut base = cached_base.clone();
-                apply_context_to_base(token.context_id, token.context_weight, &mut base)?;
+                apply_context_to_base(
+                    token.context_id,
+                    token.context_mask,
+                    token.context_weight,
+                    &mut base,
+                )?;
                 self.modulation
                     .forward_from_base(&token.coord, &base, &mut x)?;
             } else {
@@ -107,8 +112,13 @@ impl InitialTensorEncoder {
         if self.base_cache.len() < MAX_BASE_CACHE_ENTRIES {
             self.base_cache.insert(key, base.clone());
         }
-        if token.context_id > 0.0 {
-            apply_context_to_base(token.context_id, token.context_weight, &mut base)?;
+        if token.context_id > 0.0 || token.context_mask != 0 {
+            apply_context_to_base(
+                token.context_id,
+                token.context_mask,
+                token.context_weight,
+                &mut base,
+            )?;
         }
         self.modulation
             .forward_from_base(&token.coord, &base, &mut x)?;
@@ -154,17 +164,27 @@ impl InitialTensorEncoder {
         for (tok, dx) in tokens.iter().zip(d_xs.iter()) {
             let key = base_cache_key(&tok.coord);
             if let Some(cached_base) = self.base_cache.get(&key) {
-                if tok.context_id > 0.0 {
+                if tok.context_id > 0.0 || tok.context_mask != 0 {
                     base_buf.copy_from_slice(cached_base);
-                    apply_context_to_base(tok.context_id, tok.context_weight, &mut base_buf)?;
+                    apply_context_to_base(
+                        tok.context_id,
+                        tok.context_mask,
+                        tok.context_weight,
+                        &mut base_buf,
+                    )?;
                     grads.accumulate_token_from_base(&tok.coord, &base_buf, dx)?;
                 } else {
                     grads.accumulate_token_from_base(&tok.coord, cached_base, dx)?;
                 }
             } else {
                 synthesize_base_into(&tok.coord, &mut base_buf)?;
-                if tok.context_id > 0.0 {
-                    apply_context_to_base(tok.context_id, tok.context_weight, &mut base_buf)?;
+                if tok.context_id > 0.0 || tok.context_mask != 0 {
+                    apply_context_to_base(
+                        tok.context_id,
+                        tok.context_mask,
+                        tok.context_weight,
+                        &mut base_buf,
+                    )?;
                 }
                 grads.accumulate_token_from_base(&tok.coord, &base_buf, dx)?;
             }
@@ -177,8 +197,31 @@ impl InitialTensorEncoder {
 const CONTEXT_BUCKETS: f32 = 64.0;
 
 #[inline]
-fn apply_context_to_base(context_id: f32, context_weight: f32, base: &mut [f32]) -> Result<()> {
-    if context_id <= 0.0 || context_weight <= 0.0 || base.len() <= BITMASK_BITS {
+fn apply_context_to_base(
+    context_id: f32,
+    context_mask: u64,
+    context_weight: f32,
+    base: &mut [f32],
+) -> Result<()> {
+    if context_weight <= 0.0 || base.len() <= BITMASK_BITS {
+        return Ok(());
+    }
+
+    if context_mask != 0 {
+        // Gentle +/- 0.5 * context_weight shift preserves every token bit's sign while embedding
+        // the 64-bit causal SimHash topic signature directly into base[0..64].
+        let mask_delta = 0.5 * context_weight;
+        for (b, slot) in base[..BITMASK_BITS].iter_mut().enumerate() {
+            let bit_sign = if ((context_mask >> b) & 1) == 1 {
+                1.0f32
+            } else {
+                -1.0f32
+            };
+            *slot = (*slot + mask_delta * bit_sign).clamp(-1.0, 1.0);
+        }
+    }
+
+    if context_id <= 0.0 {
         return Ok(());
     }
     let clamped = context_id.clamp(0.0, 0.999_999);

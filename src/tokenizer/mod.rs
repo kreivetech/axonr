@@ -229,6 +229,7 @@ fn build_ascii_fast_cache(lexicon: &Lexicon) -> [Option<ResolvedToken>; 128] {
                 confidence: 1.0,
                 leading_space: false,
                 context_id: 0.0,
+                context_mask: 0,
                 context_weight: 0.20,
             });
         }

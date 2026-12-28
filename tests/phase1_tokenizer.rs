@@ -828,3 +828,158 @@ fn short_words_numbers_single_letters_and_code_tokens_stay_distinct() {
         }
     }
 }
+
+#[test]
+fn causal_context_id_distribution_across_diverse_prompts() {
+    let mut tok = HybridTokenizer::with_defaults(&ModelConfig::default()).expect("default tok");
+
+    let prompts = [
+        "quantum entanglement experiments measure photon polarization across distant detectors",
+        "fotosíntese em plantas de arroz mantém equilíbrio energético sob estresse térmico",
+        "fn parse_json_stream(input: &[u8]) -> Result<Value, ParseError> { unimplemented!() }",
+        "select customer_id, sum(amount) from invoices where status = 'paid' group by 1;",
+        "world war ii history focuses on alliances, logistics, and civilian resilience",
+        "gourmet catering recipes balance acidity, texture, and plating temperature",
+        "cotton t-shirt screen printing uses plastisol ink cured at high temperature",
+        "podcast production workflows include audio mastering, show notes, and distribution",
+        "queen elizabeth i navigated parliamentary politics and maritime diplomacy",
+        "linear algebra eigenvalues determine stability of discrete dynamical systems",
+        "async function fetchUserProfile(id) { return await api.get(`/users/${id}`); }",
+        "def gradient_descent(weights, grad, lr): return weights - lr * grad",
+        "o banco central ajustou a taxa básica de juros após o relatório de inflação",
+        "sentamos no banco da praça observando o movimento da estação ferroviária",
+        "organic chemistry synthesis requires anhydrous solvents under nitrogen atmosphere",
+        "medieval cathedral architecture relies on flying buttresses and ribbed vaults",
+        "cargo test --release --test phase5_train -- --ignored --nocapture",
+        "docker build -t axonr:latest --platform linux/amd64 .",
+        "solve 3*x^2 + 7*x - 12 = 0 using the quadratic formula",
+        "compute integral of sin(2*x) * exp(-x) from 0 to infinity",
+        "astronomy telescopes detect exoplanet transits via millimagnitude photometry",
+        "marine biology surveys coral reef bleaching across tropical archipelagos",
+        "microeconomics elasticity measures demand sensitivity to marginal price shifts",
+        "constitutional law separates executive, legislative, and judicial powers",
+        "chess endgame theory studies king opposition and passed pawn promotion",
+        "sourdough fermentation depends on wild yeast, lactobacilli, and hydration",
+        "linux kernel scheduler balances cpu affinity, latency, and cgroup quotas",
+        "rust borrow checker enforces aliasing xor mutability at compile time",
+        "kubernetes pod autoscaler scales replicas from prometheus cpu metrics",
+        "postgresql btree index accelerates range queries on timestamp columns",
+        "compiler optimization performs dead code elimination and loop unrolling",
+        "distributed consensus algorithms tolerate network partitions via raft terms",
+        "robotics inverse kinematics solves joint angles for end-effector poses",
+        "photovoltaic solar cells convert incident photons into direct current",
+        "epidemiology models track basic reproduction numbers across populations",
+        "violin acoustics depend on spruce soundboard resonance and bridge geometry",
+        "baroque counterpoint weaves independent melodic voices with harmonic rigor",
+        "aerospace propulsion optimizes specific impulse in cryogenic rocket engines",
+        "geothermal power plants extract steam from fractured volcanic reservoirs",
+        "cryptography zero knowledge proofs verify statements without revealing secrets",
+        "neuroscience synapses modulate plasticity through long term potentiation",
+        "linguistic morphology studies inflectional paradigms and derivational affixes",
+        "typography kerning adjusts horizontal spacing between adjacent letterforms",
+        "hydrology models forecast watershed runoff after extreme rainfall events",
+        "ceramic glazes vitrify silica and metallic oxides inside reduction kilns",
+        "origami tessellations fold flat sheets into rigid deployable structures",
+        "archaeology stratigraphy dates artifacts from undisturbed sediment layers",
+        "beekeeping colony management monitors varroa mites and nectar flows",
+        "let x = vec![1, 2, 3, 4].into_iter().map(|v| v * 2).sum::<i32>();",
+        "for i in 0..n { acc += matrix[i * stride + j] * vector[j]; }",
+        "if err != nil { return fmt.Errorf(\"open config: %w\", err) }",
+        "git rebase --onto main feature-a feature-b && git push --force-with-lease",
+        "a economia circular reduz desperdício industrial por meio de remanufatura",
+        "sistemas embarcados em tempo real exigem latência determinística de interrupção",
+        "a literatura modernista brasileira rompeu com métricas parnasianas tradicionais",
+        "análise combinatória calcula permutações com repetição em grafos bipartidos",
+        "user: explain splitting k-12 science education into majors and nonmajors. assistant:",
+        "user: explain photosynthetic capacity under suboptimal low temperatures. assistant:",
+        "user: write a story about liesel in a small dark basement. assistant:",
+        "user: describe gourmet catering secrets and presenting dishes. assistant:",
+        "user: design a t-shirt with animals and bright colors. assistant:",
+        "user: suggest services for a podcast production business. assistant:",
+        "user: discuss queen elizabeth i leadership and diplomacy. assistant:",
+        "user: explain how human spirit rises up against adversity. assistant:",
+    ];
+
+    let mut ctx_ids = Vec::with_capacity(prompts.len());
+    let mut ctx_masks = std::collections::HashSet::with_capacity(prompts.len());
+    let mut bucket_counts = [0usize; 64];
+    for p in prompts {
+        let toks = tok.tokenize("en", p).expect("tokenize prompt");
+        let last = toks.last().expect("non-empty");
+        let last_ctx = last.context_id;
+        assert!(
+            (0.0..1.0).contains(&last_ctx),
+            "context_id out of [0, 1): {last_ctx}"
+        );
+        assert_ne!(last.context_mask, 0, "expected non-zero context_mask");
+        let bucket = ((last_ctx * 64.0).floor() as usize).min(63);
+        bucket_counts[bucket] += 1;
+        ctx_ids.push(last_ctx);
+        ctx_masks.insert(last.context_mask);
+    }
+
+    let min_ctx = ctx_ids.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_ctx = ctx_ids.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mean_ctx = ctx_ids.iter().sum::<f32>() / ctx_ids.len() as f32;
+    let unique_buckets = bucket_counts.iter().filter(|&&c| c > 0).count();
+    let max_bucket_load = bucket_counts.iter().copied().max().unwrap_or(0);
+
+    println!(
+        "context_id stats (N={}): min={:.4} max={:.4} span={:.4} mean={:.4} unique_buckets_64={}/64 max_collisions_in_bucket={} unique_u64_masks={}/{}",
+        prompts.len(),
+        min_ctx,
+        max_ctx,
+        max_ctx - min_ctx,
+        mean_ctx,
+        unique_buckets,
+        max_bucket_load,
+        ctx_masks.len(),
+        prompts.len()
+    );
+    assert_eq!(
+        ctx_masks.len(),
+        prompts.len(),
+        "expected all {} prompts to produce unique 64-bit context_mask signatures",
+        prompts.len()
+    );
+
+    // 1. Causal prefix invariance: appending tokens never alters earlier context_ids.
+    let short_seq = tok.tokenize("en", "quantum physics explains").expect("short");
+    let long_seq = tok
+        .tokenize("en", "quantum physics explains photon entanglement experiments")
+        .expect("long");
+    assert!(long_seq.len() > short_seq.len());
+    for i in 0..short_seq.len() {
+        assert!(
+            (short_seq[i].context_id - long_seq[i].context_id).abs() < 1e-6,
+            "causal invariance violated at token {i}: {} vs {}",
+            short_seq[i].context_id,
+            long_seq[i].context_id
+        );
+    }
+
+    // 2. Identical trailing token under distinct topics receives distinct context_id.
+    let seq_a = tok
+        .tokenize("en", "quantum entanglement photon detectors in")
+        .expect("seq_a");
+    let seq_b = tok
+        .tokenize("en", "gourmet catering recipes balancing acidity in")
+        .expect("seq_b");
+    let last_a = seq_a.last().expect("last_a").context_id;
+    let last_b = seq_b.last().expect("last_b").context_id;
+    assert!(
+        (last_a - last_b).abs() > 1e-3,
+        "expected distinct context_id for shared trailing 'in': {last_a} vs {last_b}"
+    );
+
+    // 3. Reasonable spread across 64 diverse prompts.
+    assert!(
+        max_ctx - min_ctx > 0.15,
+        "expected context_id span > 0.15, got {}",
+        max_ctx - min_ctx
+    );
+    assert!(
+        unique_buckets >= 12,
+        "expected >= 12 unique 64-buckets across 64 prompts, got {unique_buckets}"
+    );
+}
