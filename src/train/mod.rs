@@ -66,11 +66,12 @@ impl AxonModel {
     /// Builds an [`AxonModel`] with dynamic modulation capacity initialized from
     /// `(initial_categories, initial_subcategories)` and deterministic `seed`.
     pub fn new(
-        config: ModelConfig,
+        mut config: ModelConfig,
         initial_categories: usize,
         initial_subcategories: usize,
         seed: u64,
     ) -> Result<Self> {
+        config.k_max = config.k_max.max(initial_categories);
         config.validate()?;
         let encoder = InitialTensorEncoder::new(&config, initial_categories, initial_subcategories)?;
         let stack = LayerStack::new(&config, seed)?;

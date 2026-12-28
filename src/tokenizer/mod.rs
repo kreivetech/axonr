@@ -74,11 +74,10 @@ impl HybridTokenizer {
         })
     }
 
-    /// Creates a tokenizer initialized with explicit whitespace symbols and
-    /// [`DEFAULT_SIMILARITY_THRESHOLD`], letting all words and punctuation emerge dynamically.
+    /// Creates a tokenizer initialized with an empty lexicon and
+    /// [`DEFAULT_SIMILARITY_THRESHOLD`], letting all words, punctuation, and whitespace emerge dynamically.
     pub fn with_defaults(config: &ModelConfig) -> Result<Self> {
-        let lexicon = Lexicon::with_whitespace_symbols()?;
-        Self::new(lexicon, config, DEFAULT_SIMILARITY_THRESHOLD)
+        Self::new(Lexicon::new(), config, DEFAULT_SIMILARITY_THRESHOLD)
     }
 
     /// Creates a tokenizer by loading a multilingual dictionary folder directly from disk.
@@ -140,18 +139,10 @@ impl HybridTokenizer {
 
         for piece in pieces {
             let ctx_weight = 0.20f32;
-            if is_explicit_whitespace(piece.text) {
-                let ws_tok = if let Some(cached) =
-                    fast_whitespace_token(&self.ascii_fast_cache, piece.text)
-                {
-                    cached
-                } else {
-                    self.lexicon.ensure_whitespace_symbols()?;
-                    self.refresh_caches();
-                    fast_whitespace_token(&self.ascii_fast_cache, piece.text)
-                        .ok_or_else(|| AxonError::new(ErrorCode::LexiconLookupFailed))?
-                };
-                slot_kinds.push((SlotKind::Direct(ws_tok), piece.leading_space, ctx_weight));
+            if is_explicit_whitespace(piece.text)
+                && let Some(cached) = fast_whitespace_token(&self.ascii_fast_cache, piece.text)
+            {
+                slot_kinds.push((SlotKind::Direct(cached), piece.leading_space, ctx_weight));
                 continue;
             }
 
