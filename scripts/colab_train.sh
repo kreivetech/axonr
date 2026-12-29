@@ -34,10 +34,22 @@ cargo --version
 echo "=== [3/5] Building axonr train_chat (--release --features wgpu) ==="
 cargo build --release --features wgpu --example train_chat
 
-echo "=== [4/5] Fetching UltraChat 200k dataset ==="
-if [ ! -f data/corpus/stage_b_chat.txt ] || [ ! -f data/corpus/eval_chat.txt ]; then
+echo "=== [4/5] Preparing UltraChat 200k dataset ==="
+DRIVE_CORPUS="/content/drive/MyDrive/axonr_corpus"
+mkdir -p "$REPO_DIR/data/corpus"
+if [ -f "$DRIVE_CORPUS/stage_b_chat.txt" ] && [ -f "$DRIVE_CORPUS/eval_chat.txt" ]; then
+    echo "Copying dataset from Google Drive ($DRIVE_CORPUS)..."
+    cp -f "$DRIVE_CORPUS/eval_chat.txt" "$REPO_DIR/data/corpus/eval_chat.txt"
+    cp -f "$DRIVE_CORPUS/stage_b_chat.txt" "$REPO_DIR/data/corpus/stage_b_chat.txt"
+elif [ ! -f data/corpus/stage_b_chat.txt ] || [ ! -f data/corpus/eval_chat.txt ]; then
     python3 -m pip install -q datasets huggingface_hub
     python3 scripts/fetch_training_data.py
+    if [ -d /content/drive/MyDrive ]; then
+        echo "Caching dataset to Google Drive ($DRIVE_CORPUS)..."
+        mkdir -p "$DRIVE_CORPUS"
+        cp -f "$REPO_DIR/data/corpus/eval_chat.txt" "$DRIVE_CORPUS/eval_chat.txt"
+        cp -f "$REPO_DIR/data/corpus/stage_b_chat.txt" "$DRIVE_CORPUS/stage_b_chat.txt"
+    fi
 else
     echo "Dataset already present in data/corpus/."
 fi
