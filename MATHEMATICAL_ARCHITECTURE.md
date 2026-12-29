@@ -1,6 +1,6 @@
 ---
 title: "Mathematical Architecture of axonr"
-version: "0.3.0"
+version: "0.3.1"
 author: "Kreive Tech <contact@kreive.com.br>"
 organization: "Kreive Tech"
 homepage: "https://kreive.com.br"

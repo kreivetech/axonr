@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-29
+
+### Added
+- Batched compute primitives (`batch_matvec`, `batch_matvec_transpose`, `batch_accumulate_outer`, `invalidate_cache`) on `ComputeBackend`, multi-threaded batching in `CpuBackend`, and 2D WGSL shaders (`WGSL_BATCH_MATVEC`, `WGSL_BATCH_MATVEC_TRANSPOSE`, `WGSL_BATCH_OUTER_ACC`) in `GpuBackend`.
+- Bounded VRAM weight-buffer cache (`WeightCache` in `src/backend/gpu_cache.rs`) avoiding repeated host-to-VRAM matrix uploads within a training step while staying a zero-cost no-op on CPU.
+
+### Changed
+- Batched `CrossHead` (`OutputHead::loss_and_backward_batch_with_space_and_backend`), `ReversibleLayer` block `G` forward/backward, and active-sequence `F` forward/backward across `LayerStack::forward_batch_with_backend` and `backward_stack_batch_with_backend`.
+- Updated `examples/train_chat.rs` to auto-select hardware GPU/iGPU via `Trainer::new` and `scripts/colab_train.sh` to reuse/cache the UltraChat corpus in Google Drive.
+
 ## [0.3.0] - 2026-12-28
 
 ### Added
