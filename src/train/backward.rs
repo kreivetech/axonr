@@ -91,31 +91,69 @@ fn backward_single_layer(
     let mut grads = LayerGrads::zeros(half_dim, layer.rank());
     let mut d_g = vec![0.0f32; half_dim];
     let mut d_slots = vec![vec![0.0f32; half_dim]; k_max];
-    let mut prev_xs = vec![Vec::new(); seq_len];
-    let mut prev_dys = vec![Vec::new(); seq_len];
 
-    let mut ctx_hat = vec![0.0f32; half_dim];
-    let mut d_z_from_g = vec![0.0f32; half_dim];
-    let mut d_z_from_m = vec![0.0f32; half_dim];
-    let mut tilde_dy1 = vec![0.0f32; half_dim];
-    let mut df_total = vec![0.0f32; half_dim];
+    let total_half = seq_len * half_dim;
+    let mut y1_flat = Vec::with_capacity(total_half);
+    let mut y2_flat = Vec::with_capacity(total_half);
+    let mut dy2_flat = Vec::with_capacity(total_half);
+    let mut ctx_hat_flat = vec![0.0f32; total_half];
 
-    for t in (0..seq_len).rev() {
+    for t in 0..seq_len {
         let y_t = &ys[t];
         let dy_t = &dys[t];
-        let trace = &traces[t];
-
-        if y_t.len() != model_dim || dy_t.len() != model_dim {
+        if y_t.len() != model_dim
+            || dy_t.len() != model_dim
+            || traces[t].ctx_i16.len() != half_dim
+        {
             return Err(AxonError::new(ErrorCode::DimensionMismatch));
         }
+        y1_flat.extend_from_slice(&y_t[..half_dim]);
+        y2_flat.extend_from_slice(&y_t[half_dim..]);
+        dy2_flat.extend_from_slice(&dy_t[half_dim..]);
+        dequantize_slice_i16(
+            &traces[t].ctx_i16,
+            &mut ctx_hat_flat[t * half_dim..(t + 1) * half_dim],
+        )?;
+    }
 
-        let (x_t, z_t) = layer.reverse_token_with_backend(y_t, &trace.ctx_i16, backend)?;
-        dequantize_slice_i16(&trace.ctx_i16, &mut ctx_hat)?;
+    let (g_out_flat, pre_g, hidden_g) =
+        layer.eval_g_batch_with_backend(&y1_flat, seq_len, backend)?;
+    let d_y1_from_g_flat = layer.backward_g_batch_with_cache(
+        &y1_flat,
+        &dy2_flat,
+        &pre_g,
+        &hidden_g,
+        seq_len,
+        &mut grads,
+        backend,
+    )?;
+
+    let mut x2_flat = vec![0.0f32; total_half];
+    for i in 0..total_half {
+        x2_flat[i] = y2_flat[i] - g_out_flat[i];
+    }
+
+    let (z_flat, pre_f, hidden_f) =
+        layer.eval_f_batch_with_backend(&x2_flat, &ctx_hat_flat, seq_len, backend)?;
+
+    let mut d_z_from_g = vec![0.0f32; half_dim];
+    let mut d_z_from_m = vec![0.0f32; half_dim];
+    let mut df_total = vec![0.0f32; half_dim];
+    let mut prev_xs = vec![Vec::new(); seq_len];
+    let mut prev_dys = vec![Vec::new(); seq_len];
+    let rank = layer.rank();
+
+    for t in (0..seq_len).rev() {
+        let base = t * half_dim;
+        let z_t = &z_flat[base..base + half_dim];
+        let x2_t = &x2_flat[base..base + half_dim];
+        let ctx_hat_t = &ctx_hat_flat[base..base + half_dim];
+        let trace = &traces[t];
 
         reverse_state_write(
             layer,
             trace,
-            &z_t,
+            z_t,
             &mut d_g,
             &mut d_slots,
             &mut d_z_from_g,
@@ -123,19 +161,34 @@ fn backward_single_layer(
             &mut grads,
         )?;
 
-        let (y1, _) = y_t.split_at(half_dim);
-        let (dy1, dy2) = dy_t.split_at(half_dim);
-        let (_, x2) = x_t.split_at(half_dim);
+        let dy1 = &dys[t][..half_dim];
+        let dy2 = &dys[t][half_dim..];
+        let y1 = &y1_flat[base..base + half_dim];
+        let d_y1_from_g = &d_y1_from_g_flat[base..base + half_dim];
 
-        let d_y1_from_g = layer.backward_g_with_backend(y1, dy2, &mut grads, backend)?;
+        let mut tilde_dy1 = Vec::with_capacity(half_dim);
         for j in 0..half_dim {
-            tilde_dy1[j] = dy1[j] + d_y1_from_g[j];
-            df_total[j] = tilde_dy1[j] + d_z_from_g[j] + d_z_from_m[j];
+            let ty1 = dy1[j] + d_y1_from_g[j];
+            tilde_dy1.push(ty1);
+            df_total[j] = ty1 + d_z_from_g[j] + d_z_from_m[j];
         }
 
-        let (d_x2_from_f, d_ctx) =
-            layer.backward_f_with_backend(x2, &ctx_hat, &df_total, &mut grads, backend)?;
+        let (d_x2_from_f, d_ctx) = layer.backward_f_with_cache_step(
+            x2_t,
+            ctx_hat_t,
+            &df_total,
+            &pre_f[base..base + half_dim],
+            &hidden_f[t * rank..(t + 1) * rank],
+            &mut grads,
+            backend,
+        )?;
         reverse_context_read(trace, &d_ctx, &mut d_g, &mut d_slots)?;
+
+        let mut x_t = Vec::with_capacity(model_dim);
+        for j in 0..half_dim {
+            x_t.push(y1[j] - z_t[j]);
+        }
+        x_t.extend_from_slice(x2_t);
 
         let mut dx_t = Vec::with_capacity(model_dim);
         dx_t.extend_from_slice(&tilde_dy1);

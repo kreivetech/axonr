@@ -279,6 +279,27 @@ impl ReversibleLayer {
         lambda: f32,
         backend: &dyn ComputeBackend,
     ) -> Result<(Vec<f32>, StepTrace)> {
+        let (y1, trace) = self.forward_f_step(x, sense, state, lambda, backend)?;
+        let (g_out, _, _) = self.eval_g_with_backend(&y1, backend)?;
+
+        let d = self.model_dim();
+        let (_, x2) = x.split_at(self.half_dim);
+        let mut y = Vec::with_capacity(d);
+        y.extend_from_slice(&y1);
+        for j in 0..self.half_dim {
+            y.push(x2[j] + g_out[j]);
+        }
+        Ok((y, trace))
+    }
+
+    pub(crate) fn forward_f_step(
+        &self,
+        x: &[f32],
+        sense: &SenseCoord,
+        state: &mut LayerState,
+        lambda: f32,
+        backend: &dyn ComputeBackend,
+    ) -> Result<(Vec<f32>, StepTrace)> {
         let d = self.model_dim();
         if x.len() != d || state.half_dim() != self.half_dim {
             return Err(AxonError::new(ErrorCode::DimensionMismatch));
@@ -295,21 +316,16 @@ impl ReversibleLayer {
         dequantize_slice_i16(&ctx_i16, &mut ctx_hat)?;
 
         let (z_t, _, _) = self.eval_f_with_backend(x2, &ctx_hat, backend)?;
-        let mut y = vec![0.0f32; d];
+        let mut y1 = vec![0.0f32; self.half_dim];
         for j in 0..self.half_dim {
-            y[j] = x1[j] + z_t[j];
-        }
-
-        let (g_out, _, _) = self.eval_g_with_backend(&y[..self.half_dim], backend)?;
-        for j in 0..self.half_dim {
-            y[self.half_dim + j] = x2[j] + g_out[j];
+            y1[j] = x1[j] + z_t[j];
         }
 
         let (slot_update, prev_g_i16, prev_slot_i16) =
             state.update(sense, &z_t, &self.rho_c, &self.rho_g)?;
 
         Ok((
-            y,
+            y1,
             StepTrace {
                 ctx_i16,
                 z_ctx,
@@ -430,6 +446,37 @@ impl ReversibleLayer {
         }
 
         let (_, pre_act, hidden) = self.eval_f_with_backend(x2, ctx, backend)?;
+        self.backward_f_with_cache_step(
+            x2,
+            ctx,
+            df_out,
+            &pre_act,
+            &hidden,
+            grads,
+            backend,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn backward_f_with_cache_step(
+        &self,
+        x2: &[f32],
+        ctx: &[f32],
+        df_out: &[f32],
+        pre_act: &[f32],
+        hidden: &[f32],
+        grads: &mut LayerGrads,
+        backend: &dyn ComputeBackend,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        if x2.len() != self.half_dim
+            || ctx.len() != self.half_dim
+            || df_out.len() != self.half_dim
+            || pre_act.len() != self.half_dim
+            || hidden.len() != self.rank
+        {
+            return Err(AxonError::new(ErrorCode::DimensionMismatch));
+        }
+
         let mut d_pre = vec![0.0f32; self.half_dim];
         let mut sum_in = vec![0.0f32; self.half_dim];
         for j in 0..self.half_dim {
@@ -439,7 +486,7 @@ impl ReversibleLayer {
             sum_in[j] = x2[j] + ctx[j];
         }
 
-        backend.accumulate_outer(&mut grads.d_u1, &d_pre, &hidden)?;
+        backend.accumulate_outer(&mut grads.d_u1, &d_pre, hidden)?;
         let mut d_hidden = vec![0.0f32; self.rank];
         backend.matvec_transpose(&self.u1, self.half_dim, self.rank, &d_pre, &mut d_hidden)?;
         backend.accumulate_outer(&mut grads.d_v1, &d_hidden, &sum_in)?;
@@ -454,6 +501,131 @@ impl ReversibleLayer {
         }
 
         Ok((d_x2, d_ctx))
+    }
+
+    pub(crate) fn eval_g_batch_with_backend(
+        &self,
+        y1_flat: &[f32],
+        count: usize,
+        backend: &dyn ComputeBackend,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let total = count.saturating_mul(self.half_dim);
+        if y1_flat.len() != total {
+            return Err(AxonError::new(ErrorCode::DimensionMismatch));
+        }
+        if count == 0 {
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
+        }
+
+        let mut hidden = vec![0.0f32; count * self.rank];
+        backend.batch_matvec(&self.v2, self.rank, self.half_dim, y1_flat, count, &mut hidden)?;
+        let mut proj = vec![0.0f32; total];
+        backend.batch_matvec(&self.u2, self.half_dim, self.rank, &hidden, count, &mut proj)?;
+
+        let mut pre_act = vec![0.0f32; total];
+        let mut g_out = vec![0.0f32; total];
+        for n in 0..count {
+            let base = n * self.half_dim;
+            for j in 0..self.half_dim {
+                let p = self.w_g[j] * y1_flat[base + j] + proj[base + j];
+                pre_act[base + j] = p;
+                g_out[base + j] = softsign(p);
+            }
+        }
+
+        Ok((g_out, pre_act, hidden))
+    }
+
+    pub(crate) fn eval_f_batch_with_backend(
+        &self,
+        x2_flat: &[f32],
+        ctx_flat: &[f32],
+        count: usize,
+        backend: &dyn ComputeBackend,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let total = count.saturating_mul(self.half_dim);
+        if x2_flat.len() != total || ctx_flat.len() != total {
+            return Err(AxonError::new(ErrorCode::DimensionMismatch));
+        }
+        if count == 0 {
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
+        }
+
+        let mut sum_in = vec![0.0f32; total];
+        for i in 0..total {
+            sum_in[i] = x2_flat[i] + ctx_flat[i];
+        }
+
+        let mut hidden = vec![0.0f32; count * self.rank];
+        backend.batch_matvec(&self.v1, self.rank, self.half_dim, &sum_in, count, &mut hidden)?;
+        let mut proj = vec![0.0f32; total];
+        backend.batch_matvec(&self.u1, self.half_dim, self.rank, &hidden, count, &mut proj)?;
+
+        let mut pre_act = vec![0.0f32; total];
+        let mut z_t = vec![0.0f32; total];
+        for n in 0..count {
+            let base = n * self.half_dim;
+            for j in 0..self.half_dim {
+                let p = self.w_x[j] * x2_flat[base + j]
+                    + self.w_ctx[j] * ctx_flat[base + j]
+                    + proj[base + j];
+                pre_act[base + j] = p;
+                z_t[base + j] = softsign(p);
+            }
+        }
+
+        Ok((z_t, pre_act, hidden))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn backward_g_batch_with_cache(
+        &self,
+        y1_flat: &[f32],
+        dg_out_flat: &[f32],
+        pre_act: &[f32],
+        hidden: &[f32],
+        count: usize,
+        grads: &mut LayerGrads,
+        backend: &dyn ComputeBackend,
+    ) -> Result<Vec<f32>> {
+        let total = count.saturating_mul(self.half_dim);
+        if y1_flat.len() != total
+            || dg_out_flat.len() != total
+            || pre_act.len() != total
+            || hidden.len() != count.saturating_mul(self.rank)
+        {
+            return Err(AxonError::new(ErrorCode::DimensionMismatch));
+        }
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut d_pre = vec![0.0f32; total];
+        for n in 0..count {
+            let base = n * self.half_dim;
+            for j in 0..self.half_dim {
+                let dp = dg_out_flat[base + j] * softsign_deriv(pre_act[base + j]);
+                d_pre[base + j] = dp;
+                grads.d_wg[j] += dp * y1_flat[base + j];
+            }
+        }
+
+        backend.batch_accumulate_outer(&mut grads.d_u2, &d_pre, hidden, self.half_dim, self.rank, count)?;
+        let mut d_hidden = vec![0.0f32; count * self.rank];
+        backend.batch_matvec_transpose(&self.u2, self.half_dim, self.rank, &d_pre, count, &mut d_hidden)?;
+        backend.batch_accumulate_outer(&mut grads.d_v2, &d_hidden, y1_flat, self.rank, self.half_dim, count)?;
+        let mut d_y1_proj = vec![0.0f32; total];
+        backend.batch_matvec_transpose(&self.v2, self.rank, self.half_dim, &d_hidden, count, &mut d_y1_proj)?;
+
+        let mut d_y1 = vec![0.0f32; total];
+        for n in 0..count {
+            let base = n * self.half_dim;
+            for j in 0..self.half_dim {
+                d_y1[base + j] = d_pre[base + j] * self.w_g[j] + d_y1_proj[base + j];
+            }
+        }
+
+        Ok(d_y1)
     }
 }
 

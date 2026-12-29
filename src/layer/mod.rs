@@ -161,19 +161,33 @@ impl LayerStack {
 
         for layer in &self.layers {
             state.reset();
-            let mut next = Vec::with_capacity(seq_len);
+            let mut y1_flat = Vec::with_capacity(seq_len * self.half_dim);
             let mut traces = Vec::with_capacity(seq_len);
 
             for (x_t, tok) in current.iter().zip(tokens.iter()) {
-                let (y_t, trace) = layer.forward_token_with_backend(
+                let (y1_t, trace) = layer.forward_f_step(
                     x_t,
                     &tok.coord,
                     &mut state,
                     self.lambda,
                     backend,
                 )?;
-                next.push(y_t);
+                y1_flat.extend_from_slice(&y1_t);
                 traces.push(trace);
+            }
+
+            let (g_out_flat, _, _) =
+                layer.eval_g_batch_with_backend(&y1_flat, seq_len, backend)?;
+            let mut next = Vec::with_capacity(seq_len);
+            for (t, x_t) in current.iter().enumerate() {
+                let base = t * self.half_dim;
+                let x2 = &x_t[self.half_dim..];
+                let mut y_t = Vec::with_capacity(self.half_dim * 2);
+                y_t.extend_from_slice(&y1_flat[base..base + self.half_dim]);
+                for j in 0..self.half_dim {
+                    y_t.push(x2[j] + g_out_flat[base + j]);
+                }
+                next.push(y_t);
             }
 
             current = next;
