@@ -420,11 +420,23 @@ fn primary_sense(senses: &[SenseCandidate]) -> Option<SenseCoord> {
 const SUBCATEGORY_JOIN_JACCARD: f32 = 0.60;
 const CATEGORY_JOIN_JACCARD: f32 = 0.50;
 
+fn new_emergent_category(
+    lexicon: &mut Lexicon,
+    key: &str,
+    term_mask: u64,
+) -> Result<(u16, u16, u64, f32)> {
+    let cat_name = format!("c_{}", lexicon.categories().len());
+    let cat_id = lexicon.get_or_create_category(&cat_name)?;
+    let sub_name = format!("s_{}", lexicon.subcategories().len());
+    let sub_id = lexicon.get_or_create_subcategory(cat_id, &sub_name, term_mask)?;
+    Ok((cat_id, sub_id, term_mask, deterministic_unit_coord(key)))
+}
+
 /// Resolves an unseen term purely via live binary Jaccard proximity (Section 1.6) against
 /// existing categories and subcategories:
-/// - `jaccard >= 0.60`: joins the closest existing `(category, subcategory)`.
+/// - `jaccard >= 0.60` and within list-size distance gate: joins the closest `(category, subcategory)`.
 /// - `0.50 <= jaccard < 0.60`: creates a new subcategory inside the closest existing macro category.
-/// - `jaccard < 0.50`: creates a new emergent macro category automatically.
+/// - Otherwise: creates a new emergent macro category automatically.
 fn create_novel_subcategory(lexicon: &mut Lexicon, lang: &str, key: &str) -> Result<SenseCoord> {
     let term_mask = emergent_term_mask(key);
     let closest = find_closest_subcategory(lexicon, term_mask);
@@ -433,9 +445,11 @@ fn create_novel_subcategory(lexicon: &mut Lexicon, lang: &str, key: &str) -> Res
         Some((sub_id, cat_id, sub_mask, jaccard))
             if !is_single_char && jaccard >= SUBCATEGORY_JOIN_JACCARD =>
         {
-            let anchored_r = anchor_coord_in_subcategory(lexicon, lang, sub_id, key)
-                .unwrap_or_else(|| deterministic_unit_coord(key));
-            (cat_id, sub_id, sub_mask, anchored_r)
+            if let Some(anchored_r) = anchor_coord_in_subcategory(lexicon, lang, sub_id, key) {
+                (cat_id, sub_id, sub_mask, anchored_r)
+            } else {
+                new_emergent_category(lexicon, key, term_mask)?
+            }
         }
         Some((_, cat_id, sub_mask, jaccard)) if jaccard >= CATEGORY_JOIN_JACCARD => {
             let sub_name = format!("s_{}", lexicon.subcategories().len());
@@ -443,13 +457,7 @@ fn create_novel_subcategory(lexicon: &mut Lexicon, lang: &str, key: &str) -> Res
             let sub_id = lexicon.get_or_create_subcategory(cat_id, &sub_name, blended)?;
             (cat_id, sub_id, blended, deterministic_unit_coord(key))
         }
-        _ => {
-            let cat_name = format!("c_{}", lexicon.categories().len());
-            let cat_id = lexicon.get_or_create_category(&cat_name)?;
-            let sub_name = format!("s_{}", lexicon.subcategories().len());
-            let sub_id = lexicon.get_or_create_subcategory(cat_id, &sub_name, term_mask)?;
-            (cat_id, sub_id, term_mask, deterministic_unit_coord(key))
-        }
+        _ => new_emergent_category(lexicon, key, term_mask)?,
     };
 
     let coord = SenseCoord::new(cat, sub_id, r, final_mask)?;
@@ -624,7 +632,9 @@ fn anchor_coord_in_subcategory(
             best = Some((sim, dist, *r_anchor, term.as_str()));
         }
     }
-    best.map(|(_, _, anchor_r, anchor_term)| proximity_shifted_coord(anchor_r, key, anchor_term))
+    let min_sim = 1.0 - 1.0 / (table.len() as f32 + 1.0);
+    best.filter(|(best_sim, _, _, _)| *best_sim >= min_sim)
+        .map(|(_, _, anchor_r, anchor_term)| proximity_shifted_coord(anchor_r, key, anchor_term))
 }
 
 fn proximity_shifted_coord(base_r: f32, query: &str, anchor: &str) -> f32 {
