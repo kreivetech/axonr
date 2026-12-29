@@ -254,7 +254,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 #[cfg(feature = "wgpu")]
 mod imp {
     use super::*;
-    use crate::backend::gpu_cache::WeightCache;
+    use crate::backend::gpu_cache::{GradCache, WeightCache};
     use bytemuck::{Pod, Zeroable};
     use std::sync::{Arc, Mutex, OnceLock};
 
@@ -296,6 +296,7 @@ mod imp {
         max_storage_bytes: usize,
         scratch: Mutex<Option<ScratchPool>>,
         weight_cache: Mutex<WeightCache>,
+        grad_cache: Mutex<GradCache>,
     }
 
     static GLOBAL_GPU: OnceLock<Option<GpuBackend>> = OnceLock::new();
@@ -409,6 +410,7 @@ mod imp {
                     max_storage_bytes,
                     scratch: Mutex::new(None),
                     weight_cache: Mutex::new(WeightCache::new(max_storage_bytes, is_integrated)),
+                    grad_cache: Mutex::new(GradCache::new(max_storage_bytes, is_integrated)),
                 }),
             })
         }
@@ -919,6 +921,167 @@ mod imp {
                 ((cols as u32).div_ceil(16), (rows as u32).div_ceil(16), 1),
             )?;
             dst.copy_from_slice(&res[..dst.len()]);
+            Ok(())
+        }
+
+        fn batch_accumulate_outer_deferred(
+            &self,
+            dst: &mut [f32],
+            a: &[f32],
+            b: &[f32],
+            rows: usize,
+            cols: usize,
+            count: usize,
+        ) -> Result<()> {
+            if dst.len() != rows.saturating_mul(cols)
+                || a.len() != count.saturating_mul(rows)
+                || b.len() != count.saturating_mul(cols)
+            {
+                return Err(AxonError::new(ErrorCode::DimensionMismatch));
+            }
+            if count == 0 || dst.is_empty() {
+                return Ok(());
+            }
+
+            let max_b = self.inner.max_storage_bytes as u64;
+            let in1 = bytemuck::cast_slice(a);
+            let in2 = bytemuck::cast_slice(b);
+            let in1_len = (in1.len() as u64).max(4);
+            let in2_len = (in2.len() as u64).max(4);
+            let out_len = (std::mem::size_of_val(dst) as u64).max(4);
+            if in1_len > max_b || in2_len > max_b || out_len > max_b {
+                return Err(AxonError::new(ErrorCode::BackendExecutionFailed));
+            }
+
+            let out_buf = {
+                let mut gcache = self
+                    .inner
+                    .grad_cache
+                    .lock()
+                    .map_err(|_| AxonError::new(ErrorCode::BackendExecutionFailed))?;
+                gcache.get_or_init(&self.inner.device, &self.inner.queue, dst)
+            };
+            let Some(out_buf) = out_buf else {
+                return self.batch_accumulate_outer(dst, a, b, rows, cols, count);
+            };
+
+            let uniform = Uniform4U32 {
+                a: rows as u32,
+                b: cols as u32,
+                c: count as u32,
+                d: 0,
+            };
+            let wg = ((cols as u32).div_ceil(16), (rows as u32).div_ceil(16), 1);
+
+            let mut guard = self
+                .inner
+                .scratch
+                .lock()
+                .map_err(|_| AxonError::new(ErrorCode::BackendExecutionFailed))?;
+            let pool = ensure_scratch(&self.inner.device, &mut guard, in1_len, in2_len, 4);
+            self.inner
+                .queue
+                .write_buffer(&pool.uniform_buf, 0, bytemuck::bytes_of(&uniform));
+            if !in1.is_empty() {
+                self.inner.queue.write_buffer(&pool.in1_buf, 0, in1);
+            }
+            if !in2.is_empty() {
+                self.inner.queue.write_buffer(&pool.in2_buf, 0, in2);
+            }
+
+            let bg = self
+                .inner
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("axonr_bg4_deferred"),
+                    layout: &self.inner.bgl_4,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: pool.uniform_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: pool.in1_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: pool.in2_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: out_buf.as_entire_binding(),
+                        },
+                    ],
+                });
+
+            let mut encoder = self
+                .inner
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("axonr_encoder_deferred"),
+                });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("axonr_pass_deferred"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.inner.batch_outer_pipe);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(wg.0, wg.1, wg.2);
+            }
+            self.inner.queue.submit(Some(encoder.finish()));
+            Ok(())
+        }
+
+        fn flush_grad(&self, dst: &mut [f32]) -> Result<()> {
+            let entry = {
+                let mut gcache = self
+                    .inner
+                    .grad_cache
+                    .lock()
+                    .map_err(|_| AxonError::new(ErrorCode::BackendExecutionFailed))?;
+                gcache.take(dst)
+            };
+            let Some((buf, byte_len)) = entry else {
+                return Ok(());
+            };
+            if dst.is_empty() {
+                return Ok(());
+            }
+
+            let out_len = (byte_len as u64).max(4);
+            let mut guard = self
+                .inner
+                .scratch
+                .lock()
+                .map_err(|_| AxonError::new(ErrorCode::BackendExecutionFailed))?;
+            let pool = ensure_scratch(&self.inner.device, &mut guard, 4, 4, out_len);
+
+            let mut encoder = self
+                .inner
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("axonr_flush_encoder"),
+                });
+            encoder.copy_buffer_to_buffer(&buf, 0, &pool.staging_buf, 0, out_len);
+            self.inner.queue.submit(Some(encoder.finish()));
+
+            let slice = pool.staging_buf.slice(0..out_len);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            self.inner.device.poll(wgpu::Maintain::Wait);
+            rx.recv()
+                .map_err(|_| AxonError::new(ErrorCode::BackendExecutionFailed))?
+                .map_err(|_| AxonError::new(ErrorCode::BackendExecutionFailed))?;
+
+            let data = slice.get_mapped_range();
+            let result: &[f32] = bytemuck::cast_slice(&data);
+            dst.copy_from_slice(&result[..dst.len()]);
+            drop(data);
+            pool.staging_buf.unmap();
             Ok(())
         }
 

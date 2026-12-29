@@ -151,6 +151,28 @@ impl ComputeBackend for ActiveBackend {
         }
     }
 
+    fn batch_accumulate_outer_deferred(
+        &self,
+        dst: &mut [f32],
+        a: &[f32],
+        b: &[f32],
+        rows: usize,
+        cols: usize,
+        count: usize,
+    ) -> Result<()> {
+        match self {
+            Self::Cpu(bk) => bk.batch_accumulate_outer_deferred(dst, a, b, rows, cols, count),
+            Self::Gpu(bk) => bk.batch_accumulate_outer_deferred(dst, a, b, rows, cols, count),
+        }
+    }
+
+    fn flush_grad(&self, dst: &mut [f32]) -> Result<()> {
+        match self {
+            Self::Cpu(bk) => bk.flush_grad(dst),
+            Self::Gpu(bk) => bk.flush_grad(dst),
+        }
+    }
+
     fn invalidate_cache(&self) {
         match self {
             Self::Cpu(b) => b.invalidate_cache(),
@@ -313,6 +335,25 @@ pub trait ComputeBackend {
                 &b[n * cols..(n + 1) * cols],
             )?;
         }
+        Ok(())
+    }
+
+    /// Accumulates batched outer products into a resident backend buffer when available,
+    /// deferring host readback until [`Self::flush_grad`] is called.
+    fn batch_accumulate_outer_deferred(
+        &self,
+        dst: &mut [f32],
+        a: &[f32],
+        b: &[f32],
+        rows: usize,
+        cols: usize,
+        count: usize,
+    ) -> Result<()> {
+        self.batch_accumulate_outer(dst, a, b, rows, cols, count)
+    }
+
+    /// Reads back and releases any deferred gradient buffer associated with `dst`.
+    fn flush_grad(&self, _dst: &mut [f32]) -> Result<()> {
         Ok(())
     }
 

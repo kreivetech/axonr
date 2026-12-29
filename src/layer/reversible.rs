@@ -666,7 +666,7 @@ impl ReversibleLayer {
             }
         }
 
-        backend.batch_accumulate_outer(
+        backend.batch_accumulate_outer_deferred(
             &mut grads.d_u1,
             &d_pre,
             hidden,
@@ -683,7 +683,7 @@ impl ReversibleLayer {
             count,
             &mut d_hidden,
         )?;
-        backend.batch_accumulate_outer(
+        backend.batch_accumulate_outer_deferred(
             &mut grads.d_v1,
             &d_hidden,
             &sum_in,

@@ -151,6 +151,77 @@ impl WeightCache {
     }
 }
 
+/// Bounded resident GPU gradient accumulator cache keyed by host slice pointer/length.
+///
+/// Buffers remain resident on the GPU across `batch_accumulate_outer_deferred` calls and
+/// are explicitly read back and released via `take` at the end of each layer backward pass.
+pub(crate) struct GradCache {
+    entries: HashMap<CacheKey, (Arc<wgpu::Buffer>, usize)>,
+    used_bytes: usize,
+    max_bytes: usize,
+}
+
+impl GradCache {
+    /// Creates an empty gradient accumulator cache sized dynamically for the active adapter.
+    pub(crate) fn new(max_storage_bytes: usize, is_integrated: bool) -> Self {
+        Self {
+            entries: HashMap::new(),
+            used_bytes: 0,
+            max_bytes: WeightCache::budget_for(max_storage_bytes, is_integrated),
+        }
+    }
+
+    /// Returns a resident GPU buffer for `dst`, seeding from `dst` on first access.
+    ///
+    /// Returns `None` if adding `dst` would exceed `max_bytes` (never evicts unflushed grads).
+    pub(crate) fn get_or_init(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        dst: &[f32],
+    ) -> Option<Arc<wgpu::Buffer>> {
+        let key = CacheKey {
+            ptr: dst.as_ptr() as usize,
+            len_elems: dst.len(),
+        };
+        if let Some((buf, _)) = self.entries.get(&key) {
+            return Some(Arc::clone(buf));
+        }
+
+        let byte_len = std::mem::size_of_val(dst).max(4);
+        if self.used_bytes.saturating_add(byte_len) > self.max_bytes {
+            return None;
+        }
+
+        let buf = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("axonr_grad_accum"),
+            size: byte_len as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        if !dst.is_empty() {
+            queue.write_buffer(&buf, 0, bytemuck::cast_slice(dst));
+        }
+
+        self.used_bytes += byte_len;
+        self.entries.insert(key, (Arc::clone(&buf), byte_len));
+        Some(buf)
+    }
+
+    /// Removes and returns the resident GPU buffer and its byte length for `dst`, if present.
+    pub(crate) fn take(&mut self, dst: &[f32]) -> Option<(Arc<wgpu::Buffer>, usize)> {
+        let key = CacheKey {
+            ptr: dst.as_ptr() as usize,
+            len_elems: dst.len(),
+        };
+        let (buf, byte_len) = self.entries.remove(&key)?;
+        self.used_bytes = self.used_bytes.saturating_sub(byte_len);
+        Some((buf, byte_len))
+    }
+}
+
 #[inline]
 fn sample_fingerprint(slice: &[f32]) -> [u32; 3] {
     if slice.is_empty() {

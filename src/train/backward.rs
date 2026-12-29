@@ -328,6 +328,9 @@ fn backward_batch_layer(
         }
     }
 
+    backend.flush_grad(&mut grads.d_u1)?;
+    backend.flush_grad(&mut grads.d_v1)?;
+
     Ok((prev_xs, prev_dys, grads))
 }
 
