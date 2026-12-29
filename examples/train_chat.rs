@@ -19,7 +19,7 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::time::Instant;
 
-use axonr::backend::{ActiveBackend, CpuBackend, HardwareDetector};
+use axonr::backend::HardwareDetector;
 use axonr::head::{DecodeOptions, decode_prediction, hybrid_loss_with_space};
 use axonr::tokenizer::{HybridTokenizer, Lexicon, ResolvedToken};
 use axonr::train::{AxonModel, Trainer, algebraic_lr};
@@ -474,12 +474,8 @@ fn main() {
         epsilon: 1e-6,
         max_threads: hw.recommended_threads,
     };
-    let mut trainer = Trainer::with_backend(
-        &model_cfg,
-        train_cfg,
-        ActiveBackend::Cpu(CpuBackend::new(hw.recommended_threads)),
-    )
-    .expect("create trainer");
+    let mut trainer = Trainer::new(&model_cfg, train_cfg).expect("create trainer");
+    println!("Backend: {:?}", trainer.backend());
 
     let t_train = Instant::now();
     let mut processed_tokens = 0u64;
