@@ -7,6 +7,7 @@ pub mod cpu;
 pub mod gpu;
 #[cfg(feature = "wgpu")]
 mod gpu_cache;
+pub mod gpu_shaders;
 pub mod hardware;
 
 use crate::error::{AxonError, ErrorCode, Result};
@@ -148,6 +149,28 @@ impl ComputeBackend for ActiveBackend {
         match self {
             Self::Cpu(bk) => bk.batch_accumulate_outer(dst, a, b, rows, cols, count),
             Self::Gpu(bk) => bk.batch_accumulate_outer(dst, a, b, rows, cols, count),
+        }
+    }
+
+    fn batch_accumulate_outer_deferred(
+        &self,
+        dst: &mut [f32],
+        a: &[f32],
+        b: &[f32],
+        rows: usize,
+        cols: usize,
+        count: usize,
+    ) -> Result<()> {
+        match self {
+            Self::Cpu(bk) => bk.batch_accumulate_outer_deferred(dst, a, b, rows, cols, count),
+            Self::Gpu(bk) => bk.batch_accumulate_outer_deferred(dst, a, b, rows, cols, count),
+        }
+    }
+
+    fn flush_grad(&self, dst: &mut [f32]) -> Result<()> {
+        match self {
+            Self::Cpu(bk) => bk.flush_grad(dst),
+            Self::Gpu(bk) => bk.flush_grad(dst),
         }
     }
 
@@ -313,6 +336,25 @@ pub trait ComputeBackend {
                 &b[n * cols..(n + 1) * cols],
             )?;
         }
+        Ok(())
+    }
+
+    /// Accumulates batched outer products into a resident backend buffer when available,
+    /// deferring host readback until [`Self::flush_grad`] is called.
+    fn batch_accumulate_outer_deferred(
+        &self,
+        dst: &mut [f32],
+        a: &[f32],
+        b: &[f32],
+        rows: usize,
+        cols: usize,
+        count: usize,
+    ) -> Result<()> {
+        self.batch_accumulate_outer(dst, a, b, rows, cols, count)
+    }
+
+    /// Reads back and releases any deferred gradient buffer associated with `dst`.
+    fn flush_grad(&self, _dst: &mut [f32]) -> Result<()> {
         Ok(())
     }
 

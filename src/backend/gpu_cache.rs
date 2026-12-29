@@ -9,9 +9,6 @@ use std::sync::Arc;
 
 use crate::error::{AxonError, ErrorCode, Result};
 
-/// Maximum default VRAM budget reserved for cached weight matrices (256 MiB).
-const DEFAULT_WEIGHT_CACHE_CAP_BYTES: usize = 256 * 1024 * 1024;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct CacheKey {
     ptr: usize,
@@ -35,14 +32,32 @@ pub(crate) struct WeightCache {
 }
 
 impl WeightCache {
-    /// Creates an empty weight cache capped at `min(max_storage_bytes, 256 MiB)`.
-    pub(crate) fn new(max_storage_bytes: usize) -> Self {
+    /// Derives the resident weight-cache budget from hardware-reported storage limits.
+    ///
+    /// Dedicated GPUs use the full `max_storage_bytes` limit; integrated GPUs sharing
+    /// system memory use one quarter of `max_storage_bytes` to avoid host memory pressure.
+    pub(crate) fn budget_for(max_storage_bytes: usize, is_integrated: bool) -> usize {
+        if is_integrated {
+            (max_storage_bytes / 4).max(4)
+        } else {
+            max_storage_bytes.max(4)
+        }
+    }
+
+    /// Creates an empty weight cache sized dynamically for the active adapter.
+    pub(crate) fn new(max_storage_bytes: usize, is_integrated: bool) -> Self {
         Self {
             entries: HashMap::new(),
             used_bytes: 0,
-            max_bytes: max_storage_bytes.min(DEFAULT_WEIGHT_CACHE_CAP_BYTES),
+            max_bytes: Self::budget_for(max_storage_bytes, is_integrated),
             access_seq: 0,
         }
+    }
+
+    /// Returns the active cache capacity in bytes.
+    #[cfg(test)]
+    pub(crate) fn max_bytes(&self) -> usize {
+        self.max_bytes
     }
 
     /// Marks all cached entries stale without freeing their underlying VRAM buffers.
@@ -136,6 +151,77 @@ impl WeightCache {
     }
 }
 
+/// Bounded resident GPU gradient accumulator cache keyed by host slice pointer/length.
+///
+/// Buffers remain resident on the GPU across `batch_accumulate_outer_deferred` calls and
+/// are explicitly read back and released via `take` at the end of each layer backward pass.
+pub(crate) struct GradCache {
+    entries: HashMap<CacheKey, (Arc<wgpu::Buffer>, usize)>,
+    used_bytes: usize,
+    max_bytes: usize,
+}
+
+impl GradCache {
+    /// Creates an empty gradient accumulator cache sized dynamically for the active adapter.
+    pub(crate) fn new(max_storage_bytes: usize, is_integrated: bool) -> Self {
+        Self {
+            entries: HashMap::new(),
+            used_bytes: 0,
+            max_bytes: WeightCache::budget_for(max_storage_bytes, is_integrated),
+        }
+    }
+
+    /// Returns a resident GPU buffer for `dst`, seeding from `dst` on first access.
+    ///
+    /// Returns `None` if adding `dst` would exceed `max_bytes` (never evicts unflushed grads).
+    pub(crate) fn get_or_init(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        dst: &[f32],
+    ) -> Option<Arc<wgpu::Buffer>> {
+        let key = CacheKey {
+            ptr: dst.as_ptr() as usize,
+            len_elems: dst.len(),
+        };
+        if let Some((buf, _)) = self.entries.get(&key) {
+            return Some(Arc::clone(buf));
+        }
+
+        let byte_len = std::mem::size_of_val(dst).max(4);
+        if self.used_bytes.saturating_add(byte_len) > self.max_bytes {
+            return None;
+        }
+
+        let buf = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("axonr_grad_accum"),
+            size: byte_len as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        if !dst.is_empty() {
+            queue.write_buffer(&buf, 0, bytemuck::cast_slice(dst));
+        }
+
+        self.used_bytes += byte_len;
+        self.entries.insert(key, (Arc::clone(&buf), byte_len));
+        Some(buf)
+    }
+
+    /// Removes and returns the resident GPU buffer and its byte length for `dst`, if present.
+    pub(crate) fn take(&mut self, dst: &[f32]) -> Option<(Arc<wgpu::Buffer>, usize)> {
+        let key = CacheKey {
+            ptr: dst.as_ptr() as usize,
+            len_elems: dst.len(),
+        };
+        let (buf, byte_len) = self.entries.remove(&key)?;
+        self.used_bytes = self.used_bytes.saturating_sub(byte_len);
+        Some((buf, byte_len))
+    }
+}
+
 #[inline]
 fn sample_fingerprint(slice: &[f32]) -> [u32; 3] {
     if slice.is_empty() {
@@ -152,7 +238,7 @@ fn sample_fingerprint(slice: &[f32]) -> [u32; 3] {
 
 #[cfg(test)]
 mod tests {
-    use super::sample_fingerprint;
+    use super::{WeightCache, sample_fingerprint};
 
     #[test]
     fn sample_fingerprint_detects_value_changes() {
@@ -162,5 +248,14 @@ mod tests {
         let fp2 = sample_fingerprint(&data);
         assert_ne!(fp1, fp2);
         assert_eq!(sample_fingerprint(&[]), [0, 0, 0]);
+    }
+
+    #[test]
+    fn budget_scales_with_adapter_without_hardcoded_cap() {
+        let four_gib = 4usize * 1024 * 1024 * 1024;
+        let dgpu = WeightCache::new(four_gib, false);
+        let igpu = WeightCache::new(four_gib, true);
+        assert_eq!(dgpu.max_bytes(), four_gib);
+        assert_eq!(igpu.max_bytes(), four_gib / 4);
     }
 }
