@@ -1164,3 +1164,166 @@ fn think_and_eos_training_generates_until_stop_without_length_cap() {
         );
     }
 }
+
+#[test]
+fn zero_dictionary_think_10_lines_learns_reasoning_and_eos() {
+    let model_cfg = ModelConfig {
+        chebyshev_order: 64, // d = 128
+        num_layers: 4,
+        rank: 32,
+        k_max: 32,
+        context_decay: 0.99,
+        ..ModelConfig::default()
+    };
+    let train_cfg = TrainConfig {
+        learning_rate: 3e-2,
+        beta2: 0.95,
+        weight_decay: 1e-4,
+        rms_clip: 1.0,
+        epsilon: 1e-6,
+        max_threads: 3,
+    };
+
+    let mut tok = HybridTokenizer::with_defaults(&model_cfg).expect("default tok");
+    tok.register_special_token("<think>").expect("think");
+    tok.register_special_token("</think>").expect("/think");
+    tok.register_special_token("<eos>").expect("eos");
+
+    let pairs = [
+        (
+            "user: sum two and three assistant:",
+            "<think> add two plus three equals five </think> five <eos>",
+        ),
+        (
+            "user: capital of france assistant:",
+            "<think> france capital city is paris </think> paris <eos>",
+        ),
+        (
+            "user: color of clear sky assistant:",
+            "<think> clear daytime sky looks blue </think> blue <eos>",
+        ),
+        (
+            "user: opposite of hot assistant:",
+            "<think> thermal opposite of hot is cold </think> cold <eos>",
+        ),
+        (
+            "user: days in a week assistant:",
+            "<think> one standard week contains seven days </think> seven <eos>",
+        ),
+        (
+            "user: largest ocean on earth assistant:",
+            "<think> biggest ocean basin is pacific </think> pacific <eos>",
+        ),
+        (
+            "user: boiling point of water celsius assistant:",
+            "<think> pure water boils at hundred </think> hundred <eos>",
+        ),
+        (
+            "user: planet closest to sun assistant:",
+            "<think> innermost solar planet is mercury </think> mercury <eos>",
+        ),
+        (
+            "user: legs on a spider assistant:",
+            "<think> arachnid spider walks on eight legs </think> eight <eos>",
+        ),
+        (
+            "user: language of rust compiler assistant:",
+            "<think> cargo builds safe rust code </think> rust <eos>",
+        ),
+    ];
+
+    let seqs: Vec<Vec<_>> = pairs
+        .iter()
+        .map(|(p, a)| tok.tokenize("en", &format!("{p} {a}")).expect("seq"))
+        .collect();
+    let seq_refs: Vec<&[_]> = seqs.iter().map(Vec::as_slice).collect();
+
+    let mut model = AxonModel::new(
+        model_cfg.clone(),
+        tok.lexicon().category_count(),
+        tok.lexicon().subcategory_count(),
+        5151,
+    )
+    .expect("model");
+    let mut trainer = Trainer::new(&model_cfg, train_cfg).expect("trainer");
+
+    let first = trainer.train_batch(&mut model, &seq_refs).expect("batch 1");
+    eprintln!("think_10 step=0 mean_loss={:.4}", first.mean_loss);
+    let mut last = first;
+    let max_steps = 2000usize;
+    let target_loss = 0.002f32;
+    let mut best_loss = first.mean_loss;
+    let mut stagnant_steps = 0usize;
+
+    for step in 1..max_steps {
+        let lr = algebraic_lr(3e-2, 3e-4, step as u64, 10, 0.015);
+        trainer.set_learning_rate(lr).expect("lr");
+        last = trainer.train_batch(&mut model, &seq_refs).expect("batch");
+        if last.mean_loss + 2e-4 < best_loss {
+            best_loss = last.mean_loss;
+            stagnant_steps = 0;
+        } else {
+            stagnant_steps += 1;
+        }
+        if step % 50 == 0 || last.mean_loss <= target_loss || step == max_steps - 1 {
+            eprintln!("think_10 step={step} mean_loss={:.4} lr={lr:.6}", last.mean_loss);
+        }
+        if step >= 300 && last.mean_loss <= target_loss {
+            break;
+        }
+        if step >= 500 && stagnant_steps >= 200 {
+            eprintln!("think_10 plateau stop at step={step} best_loss={best_loss:.4}");
+            break;
+        }
+        if step >= 400 && step % 200 == 0 && last.mean_loss <= 0.010 {
+            let all_match = pairs.iter().all(|(prompt_str, expected_with_eos)| {
+                let prompt = tok.tokenize("en", prompt_str).expect("prompt");
+                let generated = model
+                    .generate_until_eos(&prompt, &mut tok, "en", "<eos>", None)
+                    .expect("generate_until_eos");
+                let expected_trimmed = expected_with_eos
+                    .strip_suffix(" <eos>")
+                    .unwrap_or(expected_with_eos);
+                generated == expected_trimmed
+            });
+            if all_match {
+                eprintln!("think_10 early stop at step={step}: 10/10 exact match!");
+                break;
+            }
+        }
+    }
+
+    assert!(
+        last.mean_loss < first.mean_loss * 0.25,
+        "expected <think> 10-line convergence: first={} last={}",
+        first.mean_loss,
+        last.mean_loss
+    );
+
+    let mut passed_lines = 0usize;
+    let mut failed_lines = Vec::new();
+    for (idx, (prompt_str, expected_with_eos)) in pairs.iter().enumerate() {
+        let prompt = tok.tokenize("en", prompt_str).expect("prompt");
+        let generated = model
+            .generate_until_eos(&prompt, &mut tok, "en", "<eos>", None)
+            .expect("generate_until_eos");
+        let expected_trimmed = expected_with_eos
+            .strip_suffix(" <eos>")
+            .unwrap_or(expected_with_eos);
+        if generated == expected_trimmed {
+            passed_lines += 1;
+            eprintln!("THINK LINE {}: PASS", idx + 1);
+        } else {
+            eprintln!(
+                "THINK LINE {}: FAIL\n  got:      {generated:?}\n  expected: {expected_trimmed:?}",
+                idx + 1
+            );
+            failed_lines.push(idx + 1);
+        }
+    }
+    eprintln!("THINK SUMMARY: {passed_lines}/{} lines exact match", pairs.len());
+    assert!(
+        failed_lines.is_empty(),
+        "mismatch on <think> lines: {failed_lines:?}"
+    );
+}
