@@ -63,14 +63,15 @@ fi
 mkdir -p "$OUT_DIR"
 
 export AXONR_OUT_DIR="$OUT_DIR"
-export AXONR_CHEB="${AXONR_CHEB:-128}"
+export AXONR_CHEB="${AXONR_CHEB:-64}"
 export AXONR_RANK="${AXONR_RANK:-32}"
 export AXONR_LAYERS="${AXONR_LAYERS:-12}"
+export AXONR_EVAL_EVERY="${AXONR_EVAL_EVERY:-50}"
 
 if [ -z "${AXONR_RESUME_DIR:-}" ] && [ -d "$OUT_DIR/checkpoint_latest" ]; then
     export AXONR_RESUME_DIR="$OUT_DIR/checkpoint_latest"
     echo "Resuming from $AXONR_RESUME_DIR"
 fi
 
-echo "Output dir: $AXONR_OUT_DIR | d=$AXONR_CHEB | rank=$AXONR_RANK | layers=$AXONR_LAYERS"
+echo "Output dir: $AXONR_OUT_DIR | cheb=$AXONR_CHEB (d=$((64 + AXONR_CHEB))) | rank=$AXONR_RANK | layers=$AXONR_LAYERS | eval_every=$AXONR_EVAL_EVERY"
 exec "$REPO_DIR/target/release/examples/train_chat"
