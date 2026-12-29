@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_DIR"
+
+echo "=== [1/5] Configuring NVIDIA Vulkan ICD for Colab ==="
+if [ -e /usr/lib64-nvidia/libEGL_nvidia.so.0 ]; then
+    apt-get update -qq && apt-get install -y -qq libvulkan1 vulkan-tools >/dev/null
+    mkdir -p /etc/vulkan/icd.d
+    cat > /etc/vulkan/icd.d/nvidia_icd.json <<'EOF'
+{
+  "file_format_version": "1.0.0",
+  "ICD": {
+    "library_path": "/usr/lib64-nvidia/libEGL_nvidia.so.0",
+    "api_version": "1.4.312"
+  }
+}
+EOF
+    vulkaninfo --summary 2>/dev/null | grep -E "deviceName|driverName|apiVersion" || true
+else
+    echo "WARNING: /usr/lib64-nvidia/libEGL_nvidia.so.0 not found; wgpu may fall back to CPU."
+fi
+
+echo "=== [2/5] Installing Rust toolchain ==="
+export PATH="$HOME/.cargo/bin:$PATH"
+if ! command -v cargo >/dev/null 2>&1; then
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y -q
+    export PATH="$HOME/.cargo/bin:$PATH"
+fi
+rustc --version
+cargo --version
+
+echo "=== [3/5] Building axonr train_chat (--release --features wgpu) ==="
+cargo build --release --features wgpu --example train_chat
+
+echo "=== [4/5] Fetching UltraChat 200k dataset ==="
+if [ ! -f data/corpus/stage_b_chat.txt ] || [ ! -f data/corpus/eval_chat.txt ]; then
+    python3 -m pip install -q datasets huggingface_hub
+    python3 scripts/fetch_training_data.py
+else
+    echo "Dataset already present in data/corpus/."
+fi
+
+echo "=== [5/5] Starting training ==="
+if [ -d /content/drive/MyDrive ]; then
+    OUT_DIR="/content/drive/MyDrive/axonr_runs/axonr-chat-0.3-128d-q16"
+else
+    OUT_DIR="$REPO_DIR/runs/axonr-chat-0.3-128d-q16"
+fi
+mkdir -p "$OUT_DIR"
+
+export AXONR_OUT_DIR="$OUT_DIR"
+export AXONR_CHEB="${AXONR_CHEB:-128}"
+export AXONR_RANK="${AXONR_RANK:-32}"
+export AXONR_LAYERS="${AXONR_LAYERS:-12}"
+
+if [ -z "${AXONR_RESUME_DIR:-}" ] && [ -d "$OUT_DIR/checkpoint_latest" ]; then
+    export AXONR_RESUME_DIR="$OUT_DIR/checkpoint_latest"
+    echo "Resuming from $AXONR_RESUME_DIR"
+fi
+
+echo "Output dir: $AXONR_OUT_DIR | d=$AXONR_CHEB | rank=$AXONR_RANK | layers=$AXONR_LAYERS"
+exec "$REPO_DIR/target/release/examples/train_chat"

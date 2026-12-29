@@ -61,7 +61,9 @@ fn read_vm_rss_kb() -> u64 {
 }
 
 fn load_lines(path: &Path) -> Vec<String> {
-    let file = File::open(path).expect("open corpus file");
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
     BufReader::new(file)
         .lines()
         .map_while(std::result::Result::ok)
@@ -332,6 +334,9 @@ fn main() {
         // Pure emergent Phase 1: zero external dictionary required!
         HybridTokenizer::with_defaults(&model_cfg).expect("create zero-dict tokenizer")
     };
+    for sp in ["<think>", "</think>", "<eos>"] {
+        tok.register_special_token(sp).expect("register special token");
+    }
     let init_subs = tok.lexicon().subcategory_count();
     println!(
         "Lexicon loaded in {:.1} ms: {} categories, {} subcategories | VmRSS = {:.2} MB",
@@ -343,16 +348,15 @@ fn main() {
 
     let stage_a_lines = load_lines(&Path::new(CORPUS_DATA_DIR).join("stage_a_stories.txt"));
     let eval_a_lines = load_lines(&Path::new(CORPUS_DATA_DIR).join("eval_stories.txt"));
-    let stage_b_lines = load_lines(&Path::new(CORPUS_DATA_DIR).join("stage_b_chat.txt"));
+    let stage_b_path = Path::new(CORPUS_DATA_DIR).join("stage_b_chat.txt");
     let eval_b_lines = load_lines(&Path::new(CORPUS_DATA_DIR).join("eval_chat.txt"));
 
     let t_tok = Instant::now();
     let (stage_a_seqs, stage_a_tokens) = tokenize_corpus(&mut tok, &stage_a_lines);
     let (eval_a_seqs, eval_a_tokens) = tokenize_corpus(&mut tok, &eval_a_lines);
-    let (stage_b_seqs, stage_b_tokens) = tokenize_corpus(&mut tok, &stage_b_lines);
     let (eval_b_seqs, eval_b_tokens) = tokenize_corpus(&mut tok, &eval_b_lines);
     let tok_secs = t_tok.elapsed().as_secs_f64().max(1e-6);
-    let total_corpus_tokens = stage_a_tokens + eval_a_tokens + stage_b_tokens + eval_b_tokens;
+    let total_corpus_tokens = stage_a_tokens + eval_a_tokens + eval_b_tokens;
 
     let min_pop = tok
         .lexicon()
@@ -370,11 +374,11 @@ fn main() {
         .unwrap_or(0);
 
     println!(
-        "Pre-tokenized {} tokens ({} stories + {} chat + {} eval) in {:.2} s ({:.0} tok/s) | subcats: {} -> {} | popcnt: {}..={} | VmRSS = {:.2} MB",
+        "Pre-tokenized {} tokens ({} stories + {} eval; stage_b streamed from {}) in {:.2} s ({:.0} tok/s) | subcats: {} -> {} | popcnt: {}..={} | VmRSS = {:.2} MB",
         total_corpus_tokens,
         stage_a_tokens,
-        stage_b_tokens,
         eval_a_tokens + eval_b_tokens,
+        stage_b_path.display(),
         tok_secs,
         total_corpus_tokens as f64 / tok_secs,
         init_subs,
@@ -580,10 +584,11 @@ fn main() {
         &mut best_eval_loss,
     );
 
-    // Stage A: Fluency pre-training on TinyStoriesV2-GPT4
-    let mut order_a: Vec<usize> = (0..stage_a_seqs.len()).collect();
-    let mut no_improve_a = 0usize;
-    'stage_a: for epoch in 1..=epochs_a {
+    // Stage A: Optional TinyStories fluency pre-training (skipped when stage_a_stories.txt is absent)
+    if !stage_a_seqs.is_empty() {
+        let mut order_a: Vec<usize> = (0..stage_a_seqs.len()).collect();
+        let mut no_improve_a = 0usize;
+        'stage_a: for epoch in 1..=epochs_a {
         shuffle_indices(&mut order_a, 10_000 + epoch as u64);
         let mut ep_loss = 0.0f32;
         let mut ep_batches = 0usize;
@@ -689,87 +694,116 @@ fn main() {
             }
         }
     }
+    }
 
-    // Stage B: Chat & Math Reasoning fine-tuning on Dolly-15k + GSM8K
-    // Reset best tracker for Stage B combined metric while preserving FactoredOptimizer state
+    // Stage B: Streaming Chat Training (keeps RAM bounded on 1M+ / multi-GB datasets)
     let mut best_stage_b_loss = f32::INFINITY;
-    let mut order_b: Vec<usize> = (0..stage_b_seqs.len()).collect();
     let mut no_improve_b = 0usize;
+    let stream_chunk_lines = env_usize("AXONR_STREAM_CHUNK", 512);
 
     'stage_b: for epoch in 1..=epochs_b {
-        shuffle_indices(&mut order_b, 20_000 + epoch as u64);
         let mut ep_loss = 0.0f32;
         let mut ep_batches = 0usize;
+        let file = File::open(&stage_b_path).expect("open stage_b_chat.txt");
+        let mut reader = BufReader::new(file);
+        let mut line_buf = String::new();
+        let mut eof = false;
 
-        for chunk in order_b.chunks(batch_size) {
-            let step_idx = trainer.optimizer().step_count();
-            let lr = algebraic_lr(base_lr, min_lr, step_idx, warmup_steps, decay_rate);
-            trainer.set_learning_rate(lr).expect("set lr B");
+        while !eof {
+            let mut raw_chunk = Vec::with_capacity(stream_chunk_lines);
+            for _ in 0..stream_chunk_lines {
+                line_buf.clear();
+                let n = reader.read_line(&mut line_buf).expect("read chat line");
+                if n == 0 {
+                    eof = true;
+                    break;
+                }
+                let trimmed = line_buf.trim();
+                if !trimmed.is_empty() {
+                    raw_chunk.push(trimmed.to_string());
+                }
+            }
+            if raw_chunk.is_empty() {
+                continue;
+            }
 
-            let refs: Vec<&[ResolvedToken]> =
-                chunk.iter().map(|&idx| stage_b_seqs[idx].as_slice()).collect();
-            let batch_tokens: usize = refs.iter().map(|s| s.len()).sum();
-            let rep = trainer.train_batch(&mut model, &refs).expect("train batch B");
+            let (chunk_seqs, _) = tokenize_corpus(&mut tok, &raw_chunk);
+            if chunk_seqs.is_empty() {
+                continue;
+            }
+            let mut order_chunk: Vec<usize> = (0..chunk_seqs.len()).collect();
+            shuffle_indices(&mut order_chunk, 20_000 + (epoch as u64) * 1009 + ep_batches as u64);
 
-            ep_loss += rep.mean_loss;
-            ep_batches += 1;
-            processed_tokens += batch_tokens as u64;
+            for batch_idx in order_chunk.chunks(batch_size) {
+                let step_idx = trainer.optimizer().step_count();
+                let lr = algebraic_lr(base_lr, min_lr, step_idx, warmup_steps, decay_rate);
+                trainer.set_learning_rate(lr).expect("set lr B");
 
-            if rep.step.is_multiple_of(25) {
-                let rss = read_vm_rss_kb();
-                let elapsed = t_train.elapsed().as_secs_f64().max(1e-6);
-                let tps = processed_tokens as f64 / elapsed;
-                let _ = writeln!(
-                    train_csv,
-                    "{},stage_b,{},{:.6},{},{:.6},{:.6},{:.6},{},{},{},{:.2},{:.1}",
-                    rep.step,
-                    epoch,
-                    lr,
-                    batch_tokens,
-                    rep.mean_loss,
-                    rep.mean_bit_loss,
-                    rep.mean_r_loss,
-                    rep.active_categories,
-                    rep.active_subcategories,
-                    rss,
-                    elapsed,
-                    tps
-                );
-                let _ = train_csv.flush();
-                if rep.step.is_multiple_of(100) {
-                    println!(
-                        "[Stage B ep {epoch}/{epochs_b} step {}] loss={:.4} (bit={:.4}, r={:.4}) | lr={:.5} | {:.0} tok/s | VmRSS={:.1} MB | {:.1}s",
+                let refs: Vec<&[ResolvedToken]> =
+                    batch_idx.iter().map(|&idx| chunk_seqs[idx].as_slice()).collect();
+                let batch_tokens: usize = refs.iter().map(|s| s.len()).sum();
+                let rep = trainer.train_batch(&mut model, &refs).expect("train batch B");
+
+                ep_loss += rep.mean_loss;
+                ep_batches += 1;
+                processed_tokens += batch_tokens as u64;
+
+                if rep.step.is_multiple_of(25) {
+                    let rss = read_vm_rss_kb();
+                    let elapsed = t_train.elapsed().as_secs_f64().max(1e-6);
+                    let tps = processed_tokens as f64 / elapsed;
+                    let _ = writeln!(
+                        train_csv,
+                        "{},stage_b,{},{:.6},{},{:.6},{:.6},{:.6},{},{},{},{:.2},{:.1}",
                         rep.step,
+                        epoch,
+                        lr,
+                        batch_tokens,
                         rep.mean_loss,
                         rep.mean_bit_loss,
                         rep.mean_r_loss,
-                        lr,
-                        tps,
-                        rss as f64 / 1024.0,
-                        elapsed
+                        rep.active_categories,
+                        rep.active_subcategories,
+                        rss,
+                        elapsed,
+                        tps
                     );
-                }
-            }
-
-            if rep.step.is_multiple_of(eval_every) {
-                let (_, _, improved) = run_eval_and_checkpoint(
-                    "stage_b",
-                    epoch,
-                    rep.step,
-                    &mut model,
-                    &mut tok,
-                    &mut eval_csv,
-                    &mut best_stage_b_loss,
-                );
-                if improved {
-                    no_improve_b = 0;
-                } else {
-                    no_improve_b += 1;
-                    if no_improve_b >= patience {
+                    let _ = train_csv.flush();
+                    if rep.step.is_multiple_of(100) {
                         println!(
-                            "Stage B converged (no held-out improvement for {patience} evals)."
+                            "[Stage B ep {epoch}/{epochs_b} step {}] loss={:.4} (bit={:.4}, r={:.4}) | lr={:.5} | {:.0} tok/s | VmRSS={:.1} MB | {:.1}s",
+                            rep.step,
+                            rep.mean_loss,
+                            rep.mean_bit_loss,
+                            rep.mean_r_loss,
+                            lr,
+                            tps,
+                            rss as f64 / 1024.0,
+                            elapsed
                         );
-                        break 'stage_b;
+                    }
+                }
+
+                if rep.step.is_multiple_of(eval_every) {
+                    let (_, _, improved) = run_eval_and_checkpoint(
+                        "stage_b",
+                        epoch,
+                        rep.step,
+                        &mut model,
+                        &mut tok,
+                        &mut eval_csv,
+                        &mut best_stage_b_loss,
+                    );
+                    if improved {
+                        no_improve_b = 0;
+                    } else {
+                        no_improve_b += 1;
+                        if no_improve_b >= patience {
+                            println!(
+                                "Stage B converged (no held-out improvement for {patience} evals)."
+                            );
+                            break 'stage_b;
+                        }
                     }
                 }
             }
