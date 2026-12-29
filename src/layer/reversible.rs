@@ -627,6 +627,92 @@ impl ReversibleLayer {
 
         Ok(d_y1)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn backward_f_batch_with_cache(
+        &self,
+        x2_flat: &[f32],
+        ctx_flat: &[f32],
+        df_out_flat: &[f32],
+        pre_act: &[f32],
+        hidden: &[f32],
+        count: usize,
+        grads: &mut LayerGrads,
+        backend: &dyn ComputeBackend,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let total = count.saturating_mul(self.half_dim);
+        if x2_flat.len() != total
+            || ctx_flat.len() != total
+            || df_out_flat.len() != total
+            || pre_act.len() != total
+            || hidden.len() != count.saturating_mul(self.rank)
+        {
+            return Err(AxonError::new(ErrorCode::DimensionMismatch));
+        }
+        if count == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let mut d_pre = vec![0.0f32; total];
+        let mut sum_in = vec![0.0f32; total];
+        for n in 0..count {
+            let base = n * self.half_dim;
+            for j in 0..self.half_dim {
+                let dp = df_out_flat[base + j] * softsign_deriv(pre_act[base + j]);
+                d_pre[base + j] = dp;
+                grads.d_wx[j] += dp * x2_flat[base + j];
+                grads.d_wctx[j] += dp * ctx_flat[base + j];
+                sum_in[base + j] = x2_flat[base + j] + ctx_flat[base + j];
+            }
+        }
+
+        backend.batch_accumulate_outer(
+            &mut grads.d_u1,
+            &d_pre,
+            hidden,
+            self.half_dim,
+            self.rank,
+            count,
+        )?;
+        let mut d_hidden = vec![0.0f32; count * self.rank];
+        backend.batch_matvec_transpose(
+            &self.u1,
+            self.half_dim,
+            self.rank,
+            &d_pre,
+            count,
+            &mut d_hidden,
+        )?;
+        backend.batch_accumulate_outer(
+            &mut grads.d_v1,
+            &d_hidden,
+            &sum_in,
+            self.rank,
+            self.half_dim,
+            count,
+        )?;
+        let mut d_sum = vec![0.0f32; total];
+        backend.batch_matvec_transpose(
+            &self.v1,
+            self.rank,
+            self.half_dim,
+            &d_hidden,
+            count,
+            &mut d_sum,
+        )?;
+
+        let mut d_x2 = vec![0.0f32; total];
+        let mut d_ctx = vec![0.0f32; total];
+        for n in 0..count {
+            let base = n * self.half_dim;
+            for j in 0..self.half_dim {
+                d_x2[base + j] = d_pre[base + j] * self.w_x[j] + d_sum[base + j];
+                d_ctx[base + j] = d_pre[base + j] * self.w_ctx[j] + d_sum[base + j];
+            }
+        }
+
+        Ok((d_x2, d_ctx))
+    }
 }
 
 /// Minimal deterministic SplitMix64 generator for reproducible zero-dependency weight init.

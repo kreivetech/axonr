@@ -17,6 +17,10 @@ pub use state::{CategorySlot, LayerState, SlotUpdateKind, StepTrace};
 /// Output returned by [`LayerStack::forward_sequence`] and [`LayerStack::forward_sequence_with_backend`].
 pub type SequenceForwardOutput = (Vec<Vec<f32>>, Vec<Vec<StepTrace>>);
 
+/// Output returned by batched [`LayerStack::forward_batch_with_backend`]:
+/// `(per_seq_final_outputs, per_seq_layer_traces)`.
+pub type BatchForwardOutput = (Vec<Vec<Vec<f32>>>, Vec<Vec<Vec<StepTrace>>>);
+
 /// Stack of `L` reversible sparse categorical memory layers.
 #[derive(Debug, Clone)]
 pub struct LayerStack {
@@ -195,5 +199,155 @@ impl LayerStack {
         }
 
         Ok((current, all_traces))
+    }
+
+    /// Runs a batch of sequences `batch_xs` through all `L` reversible layers, batching
+    /// `F` across active sequences at each step `t` and `G` across all tokens per layer.
+    pub fn forward_batch_with_backend(
+        &self,
+        batch_xs: &[Vec<Vec<f32>>],
+        batch_tokens: &[&[ResolvedToken]],
+        backend: &dyn ComputeBackend,
+    ) -> Result<BatchForwardOutput> {
+        let batch_size = batch_xs.len();
+        if batch_size == 0 || batch_tokens.len() != batch_size {
+            return Err(AxonError::new(ErrorCode::EmptyInput));
+        }
+
+        let mut max_len = 0usize;
+        let mut total_tokens = 0usize;
+        for (xs, toks) in batch_xs.iter().zip(batch_tokens.iter()) {
+            if xs.is_empty() || xs.len() != toks.len() {
+                return Err(AxonError::new(ErrorCode::DimensionMismatch));
+            }
+            max_len = max_len.max(xs.len());
+            total_tokens += xs.len();
+        }
+
+        let mut current: Vec<Vec<Vec<f32>>> = batch_xs.to_vec();
+        let mut per_seq_traces: Vec<Vec<Vec<StepTrace>>> = batch_xs
+            .iter()
+            .map(|_| Vec::with_capacity(self.layers.len()))
+            .collect();
+        let mut states: Vec<LayerState> = (0..batch_size)
+            .map(|_| LayerState::new(self.half_dim, self.k_max, self.energy_decay))
+            .collect::<Result<Vec<_>>>()?;
+
+        for layer in &self.layers {
+            for state in &mut states {
+                state.reset();
+            }
+
+            let mut seq_y1s: Vec<Vec<Vec<f32>>> = current
+                .iter()
+                .map(|xs| Vec::with_capacity(xs.len()))
+                .collect();
+            let mut layer_traces: Vec<Vec<StepTrace>> = current
+                .iter()
+                .map(|xs| Vec::with_capacity(xs.len()))
+                .collect();
+
+            let mut active_indices = Vec::with_capacity(batch_size);
+            let mut x2_step = Vec::with_capacity(batch_size * self.half_dim);
+            let mut ctx_step = Vec::with_capacity(batch_size * self.half_dim);
+            let mut ctx_i16_step = Vec::with_capacity(batch_size);
+            let mut z_ctx_step = Vec::with_capacity(batch_size);
+            let mut weights_step = Vec::with_capacity(batch_size);
+
+            for t in 0..max_len {
+                active_indices.clear();
+                x2_step.clear();
+                ctx_step.clear();
+                ctx_i16_step.clear();
+                z_ctx_step.clear();
+                weights_step.clear();
+
+                for s in 0..batch_size {
+                    if t >= current[s].len() {
+                        continue;
+                    }
+                    let x_t = &current[s][t];
+                    if x_t.len() != self.half_dim * 2 {
+                        return Err(AxonError::new(ErrorCode::DimensionMismatch));
+                    }
+                    let (_, x2) = x_t.split_at(self.half_dim);
+                    let mut ctx_raw = vec![0.0f32; self.half_dim];
+                    let (z_ctx, active_weights) = context::read_context_with_content(
+                        &states[s],
+                        &batch_tokens[s][t].coord,
+                        x2,
+                        self.lambda,
+                        &mut ctx_raw,
+                    )?;
+                    let mut ctx_i16 = vec![0i16; self.half_dim];
+                    crate::tensor::quantize_slice_i16(&ctx_raw, &mut ctx_i16)?;
+                    let mut ctx_hat = vec![0.0f32; self.half_dim];
+                    crate::tensor::dequantize_slice_i16(&ctx_i16, &mut ctx_hat)?;
+
+                    active_indices.push(s);
+                    x2_step.extend_from_slice(x2);
+                    ctx_step.extend_from_slice(&ctx_hat);
+                    ctx_i16_step.push(ctx_i16);
+                    z_ctx_step.push(z_ctx);
+                    weights_step.push(active_weights);
+                }
+
+                let active_count = active_indices.len();
+                let (z_step, _, _) =
+                    layer.eval_f_batch_with_backend(&x2_step, &ctx_step, active_count, backend)?;
+
+                for (idx, &s) in active_indices.iter().enumerate() {
+                    let base = idx * self.half_dim;
+                    let z_t = &z_step[base..base + self.half_dim];
+                    let x1 = &current[s][t][..self.half_dim];
+                    let mut y1 = Vec::with_capacity(self.half_dim);
+                    for j in 0..self.half_dim {
+                        y1.push(x1[j] + z_t[j]);
+                    }
+                    let (slot_update, prev_g_i16, prev_slot_i16) = states[s].update(
+                        &batch_tokens[s][t].coord,
+                        z_t,
+                        &layer.rho_c,
+                        &layer.rho_g,
+                    )?;
+                    seq_y1s[s].push(y1);
+                    layer_traces[s].push(StepTrace {
+                        ctx_i16: std::mem::take(&mut ctx_i16_step[idx]),
+                        z_ctx: z_ctx_step[idx],
+                        active_weights: std::mem::take(&mut weights_step[idx]),
+                        slot_update,
+                        prev_g_i16,
+                        prev_slot_i16,
+                    });
+                }
+            }
+
+            let mut y1_all_flat = Vec::with_capacity(total_tokens * self.half_dim);
+            for y1s in &seq_y1s {
+                for y1 in y1s {
+                    y1_all_flat.extend_from_slice(y1);
+                }
+            }
+            let (g_out_all, _, _) =
+                layer.eval_g_batch_with_backend(&y1_all_flat, total_tokens, backend)?;
+
+            let mut g_offset = 0usize;
+            for s in 0..batch_size {
+                let seq_len = current[s].len();
+                for t in 0..seq_len {
+                    let x2 = &current[s][t][self.half_dim..];
+                    let mut y_t = Vec::with_capacity(self.half_dim * 2);
+                    y_t.extend_from_slice(&seq_y1s[s][t]);
+                    for j in 0..self.half_dim {
+                        y_t.push(x2[j] + g_out_all[g_offset + j]);
+                    }
+                    current[s][t] = y_t;
+                    g_offset += self.half_dim;
+                }
+                per_seq_traces[s].push(std::mem::take(&mut layer_traces[s]));
+            }
+        }
+
+        Ok((current, per_seq_traces))
     }
 }

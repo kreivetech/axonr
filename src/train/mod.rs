@@ -18,7 +18,9 @@ use crate::layer::{LayerGrads, LayerStack, LayerState};
 use crate::tensor::{InitialTensorEncoder, ModulationGrads};
 use crate::tokenizer::{CausalContextTracker, HybridTokenizer, Lexicon, ResolvedToken};
 
-pub use backward::{backward_stack, backward_stack_with_backend};
+pub use backward::{
+    backward_stack, backward_stack_batch_with_backend, backward_stack_with_backend,
+};
 pub use checkpoint::{
     CHECKPOINT_MAGIC, CHECKPOINT_VERSION, load_checkpoint, load_model_bundle, save_checkpoint,
     save_model_bundle,
@@ -455,26 +457,25 @@ impl Trainer {
             .collect();
         let mut acc_mod = ModulationGrads::new(dim)?;
 
-        let mut seq_forwards = Vec::with_capacity(batch.len());
+        let mut batch_xs = Vec::with_capacity(batch.len());
+        for &tokens in batch {
+            batch_xs.push(model.encoder.encode_sequence(tokens)?);
+        }
+
+        let (batch_final_ys, batch_traces) =
+            model
+                .stack
+                .forward_batch_with_backend(&batch_xs, batch, &self.backend)?;
+
         let mut ys_flat = Vec::with_capacity(total_preds * dim);
         let mut head_targets = Vec::with_capacity(total_preds);
-
-        for &tokens in batch {
-            let seq_len = tokens.len();
-            let pred_count = seq_len - 1;
-
-            let xs = model.encoder.encode_sequence(tokens)?;
-            let (final_ys, traces) =
-                model
-                    .stack
-                    .forward_sequence_with_backend(&xs, tokens, &self.backend)?;
-
+        for (&tokens, final_ys) in batch.iter().zip(batch_final_ys.iter()) {
+            let pred_count = tokens.len() - 1;
             for t in 0..pred_count {
                 ys_flat.extend_from_slice(&final_ys[t]);
                 let target_tok = &tokens[t + 1];
                 head_targets.push((&target_tok.coord, target_tok.leading_space));
             }
-            seq_forwards.push((tokens, final_ys, traces));
         }
 
         let (total_loss, total_bit_loss, total_r_loss, d_ys_flat) =
@@ -485,11 +486,11 @@ impl Trainer {
                 &self.backend,
             )?;
 
+        let mut batch_dys = Vec::with_capacity(batch.len());
         let mut dy_offset = 0usize;
-        for (tokens, final_ys, traces) in seq_forwards {
+        for &tokens in batch {
             let seq_len = tokens.len();
             let pred_count = seq_len - 1;
-
             let mut d_ys = vec![vec![0.0f32; dim]; seq_len];
             for dy_slot in d_ys.iter_mut().take(pred_count) {
                 let src = &d_ys_flat[dy_offset..dy_offset + dim];
@@ -498,21 +499,24 @@ impl Trainer {
                 }
                 dy_offset += dim;
             }
+            batch_dys.push(d_ys);
+        }
 
-            let (d_xs, seq_layer_grads) = backward_stack_with_backend(
-                &model.stack,
-                &final_ys,
-                &d_ys,
-                &traces,
-                model.config.k_max,
-                &self.backend,
-            )?;
+        let (batch_d_xs, batch_layer_grads) = backward_stack_batch_with_backend(
+            &model.stack,
+            &batch_final_ys,
+            &batch_dys,
+            &batch_traces,
+            model.config.k_max,
+            &self.backend,
+        )?;
 
-            for (acc, seq_g) in acc_layers.iter_mut().zip(seq_layer_grads.iter()) {
-                acc.add_scaled(seq_g, 1.0)?;
-            }
+        for (acc, layer_g) in acc_layers.iter_mut().zip(batch_layer_grads.iter()) {
+            acc.add_scaled(layer_g, 1.0)?;
+        }
 
-            let seq_mod_grads = model.encoder.backward_sequence(tokens, &d_xs)?;
+        for (&tokens, d_xs) in batch.iter().zip(batch_d_xs.iter()) {
+            let seq_mod_grads = model.encoder.backward_sequence(tokens, d_xs)?;
             acc_mod.add_scaled(&seq_mod_grads, 1.0)?;
         }
 
