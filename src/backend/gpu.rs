@@ -408,7 +408,7 @@ mod imp {
                     is_integrated,
                     max_storage_bytes,
                     scratch: Mutex::new(None),
-                    weight_cache: Mutex::new(WeightCache::new(max_storage_bytes)),
+                    weight_cache: Mutex::new(WeightCache::new(max_storage_bytes, is_integrated)),
                 }),
             })
         }
