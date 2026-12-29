@@ -2,8 +2,8 @@
 //!
 //! Trains on clean, natural-punctuation corpora prepared by `scripts/fetch_training_data.py`:
 //! - Lexicon: `data/lexicon/` (semantic-graph WordNet built by `scripts/build_lexicon.py`)
-//! - Stage A: `data/corpus/stage_a_stories.txt` (TinyStoriesV2-GPT4 fluency)
-//! - Stage B: `data/corpus/stage_b_chat.txt` (Dolly-15k + GSM8K chat and reasoning)
+//! - Stage A: `data/corpus/stage_a_stories.txt` (optional pre-training corpus)
+//! - Stage B: `data/corpus/stage_b_chat.txt` (primary streaming corpus)
 //! - Held-out eval: `data/corpus/eval_stories.txt` + `data/corpus/eval_chat.txt`
 //!
 //! Features:
@@ -20,7 +20,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use axonr::backend::HardwareDetector;
-use axonr::head::{DecodeOptions, decode_prediction, hybrid_loss_with_space};
+use axonr::head::{decode_prediction, hybrid_loss_with_space};
 use axonr::tokenizer::{HybridTokenizer, Lexicon, ResolvedToken};
 use axonr::train::{AxonModel, Trainer, algebraic_lr};
 use axonr::{ModelConfig, TrainConfig};
@@ -218,67 +218,6 @@ fn evaluate_heldout(
     }
 }
 
-fn generate_continuation(
-    model: &mut AxonModel,
-    tok: &mut HybridTokenizer,
-    prompt: &str,
-    max_new_tokens: usize,
-    decode_opts: &DecodeOptions,
-) -> String {
-    let Ok(tokens) = tok.tokenize("en", prompt) else {
-        return String::new();
-    };
-    let Ok(mut session) = model.start_session() else {
-        return String::new();
-    };
-    let Ok(mut pred) = model.feed_prompt_session(&mut session, &tokens) else {
-        return String::new();
-    };
-
-    let mut recent_terms: Vec<String> = Vec::with_capacity(max_new_tokens);
-    let mut out_text = String::new();
-
-    for _ in 0..max_new_tokens {
-        let recent_refs: Vec<&str> = recent_terms.iter().map(String::as_str).collect();
-        let Ok(dec) = model.head().decode_with_options(
-            &pred,
-            tok.lexicon(),
-            "en",
-            &recent_refs,
-            decode_opts,
-        ) else {
-            break;
-        };
-
-        out_text.push_str(&dec.format_piece());
-        recent_terms.push(dec.term.clone());
-
-        let next_tok = if dec.term.len() == 1
-            && let Some(ch) = dec.term.chars().next()
-            && let Some(mut fast) = tok.fast_ascii_token(ch)
-        {
-            fast.leading_space = dec.leading_space;
-            fast
-        } else {
-            let Ok(next_toks) = tok.tokenize("en", &dec.term) else {
-                break;
-            };
-            let Some(mut first) = next_toks.first().copied() else {
-                break;
-            };
-            first.leading_space = dec.leading_space;
-            first
-        };
-
-        let Ok(next_pred) = model.step_session(&mut session, &next_tok) else {
-            break;
-        };
-        pred = next_pred;
-    }
-
-    out_text
-}
-
 fn main() {
     let start_all = Instant::now();
     let hw = HardwareDetector::new().detect_system();
@@ -429,41 +368,6 @@ fn main() {
     )
     .expect("eval csv header");
 
-    let decode_opts = DecodeOptions {
-        lambda: model_cfg.lambda,
-        candidate_subcategories: 8,
-        repetition_penalty: 0.14,
-        repetition_window: 8,
-    };
-    let prompts_a = [
-        (
-            "Once upon a time, in a pretty forest, there lived",
-            " a big bear and a small rabbit. They were good friends",
-        ),
-        (
-            "Once upon a time there was a yellow table. It belonged to",
-            " a little boy who was three years old.",
-        ),
-        (
-            "Once upon a time there were two friends, a fox and",
-            " a bear. They played together a lot and had great fun",
-        ),
-    ];
-    let prompts_b = [
-        (
-            "User: Which is a species of fish? Tope or Rope Assistant:",
-            " Tope",
-        ),
-        (
-            "User: Why can camels survive for long without water? Assistant:",
-            " Camels use the fat in their humps to keep them filled",
-        ),
-        (
-            "User: The girl scouts earned $30 total from selling delicious cookies. They want to go to the pool. It will cost them $2.50 per person to go and 10 people are going. What is the amount left? Assistant:",
-            " The girls paid $2.50/person * 10 people = $25.",
-        ),
-    ];
-
     let warmup_steps = 50u64;
     let decay_rate = 0.0004_f32;
     let train_cfg = TrainConfig {
@@ -531,38 +435,31 @@ fn main() {
             rss as f64 / 1024.0,
             if improved { "NEW BEST" } else { "no-improve" }
         );
-        println!(
-            "  Stories held-out: loss={:.4} (bit={:.4}, r={:.4}, sp={:.4}) | bit_acc={:.2}% | sub_top1={:.2}% | term_top1={:.2}% | space_acc={:.2}%",
-            ev_s.mean_loss,
-            ev_s.mean_bit_loss,
-            ev_s.mean_r_loss,
-            ev_s.mean_space_loss,
-            ev_s.bit_acc * 100.0,
-            ev_s.subcat_top1_acc * 100.0,
-            ev_s.term_top1_acc * 100.0,
-            ev_s.space_acc * 100.0
-        );
-        println!(
-            "  Chat+GSM held-out: loss={:.4} (bit={:.4}, r={:.4}, sp={:.4}) | bit_acc={:.2}% | sub_top1={:.2}% | term_top1={:.2}% | space_acc={:.2}%",
-            ev_c.mean_loss,
-            ev_c.mean_bit_loss,
-            ev_c.mean_r_loss,
-            ev_c.mean_space_loss,
-            ev_c.bit_acc * 100.0,
-            ev_c.subcat_top1_acc * 100.0,
-            ev_c.term_top1_acc * 100.0,
-            ev_c.space_acc * 100.0
-        );
-        let active_prompts = if stage == "stage_b" {
-            &prompts_b
-        } else {
-            &prompts_a
-        };
-        for (p, expected) in active_prompts {
-            let generated = generate_continuation(model, tok, p, 16, &decode_opts);
-            println!("  Sample \"{p}\"");
-            println!("    Expected: \"{expected}\"");
-            println!("    Got:      \"{generated}\"");
+        if !eval_a_seqs.is_empty() {
+            println!(
+                "  Stage A held-out: loss={:.4} (bit={:.4}, r={:.4}, sp={:.4}) | bit_acc={:.2}% | sub_top1={:.2}% | term_top1={:.2}% | space_acc={:.2}%",
+                ev_s.mean_loss,
+                ev_s.mean_bit_loss,
+                ev_s.mean_r_loss,
+                ev_s.mean_space_loss,
+                ev_s.bit_acc * 100.0,
+                ev_s.subcat_top1_acc * 100.0,
+                ev_s.term_top1_acc * 100.0,
+                ev_s.space_acc * 100.0
+            );
+        }
+        if !eval_b_seqs.is_empty() {
+            println!(
+                "  Stage B held-out: loss={:.4} (bit={:.4}, r={:.4}, sp={:.4}) | bit_acc={:.2}% | sub_top1={:.2}% | term_top1={:.2}% | space_acc={:.2}%",
+                ev_c.mean_loss,
+                ev_c.mean_bit_loss,
+                ev_c.mean_r_loss,
+                ev_c.mean_space_loss,
+                ev_c.bit_acc * 100.0,
+                ev_c.subcat_top1_acc * 100.0,
+                ev_c.term_top1_acc * 100.0,
+                ev_c.space_acc * 100.0
+            );
         }
         println!();
 
@@ -580,7 +477,7 @@ fn main() {
         &mut best_eval_loss,
     );
 
-    // Stage A: Optional TinyStories fluency pre-training (skipped when stage_a_stories.txt is absent)
+    // Stage A: Optional pre-training corpus (skipped when stage_a_stories.txt is absent)
     if !stage_a_seqs.is_empty() {
         let mut order_a: Vec<usize> = (0..stage_a_seqs.len()).collect();
         let mut no_improve_a = 0usize;
@@ -692,7 +589,7 @@ fn main() {
     }
     }
 
-    // Stage B: Streaming Chat Training (keeps RAM bounded on 1M+ / multi-GB datasets)
+    // Stage B: Streaming corpus training (keeps RAM bounded on 1M+ / multi-GB datasets)
     let mut best_stage_b_loss = f32::INFINITY;
     let mut no_improve_b = 0usize;
     let stream_chunk_lines = env_usize("AXONR_STREAM_CHUNK", 512);
