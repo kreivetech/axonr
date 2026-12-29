@@ -7,6 +7,7 @@ pub mod cpu;
 pub mod gpu;
 #[cfg(feature = "wgpu")]
 mod gpu_cache;
+pub mod gpu_shaders;
 pub mod hardware;
 
 use crate::error::{AxonError, ErrorCode, Result};
