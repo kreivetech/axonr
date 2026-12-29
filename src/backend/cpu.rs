@@ -83,17 +83,7 @@ impl ComputeBackend for CpuBackend {
             return Err(AxonError::new(ErrorCode::DimensionMismatch));
         }
 
-        out.fill(0.0);
-        for (i, &xi) in x.iter().enumerate() {
-            if xi == 0.0 {
-                continue;
-            }
-            let row = &matrix[i * cols..(i + 1) * cols];
-            for j in 0..cols {
-                out[j] += row[j] * xi;
-            }
-        }
-
+        matvec_transpose_vec(matrix, cols, x, out);
         Ok(())
     }
 
@@ -103,16 +93,171 @@ impl ComputeBackend for CpuBackend {
             return Err(AxonError::new(ErrorCode::DimensionMismatch));
         }
 
-        for (i, &ai) in a.iter().enumerate() {
-            if ai == 0.0 {
-                continue;
-            }
-            let row = &mut dst[i * cols..(i + 1) * cols];
-            for j in 0..cols {
-                row[j] += ai * b[j];
-            }
+        accumulate_outer_vec(dst, a, b, cols);
+        Ok(())
+    }
+
+    fn batch_matvec(
+        &self,
+        matrix: &[f32],
+        rows: usize,
+        cols: usize,
+        xs: &[f32],
+        count: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
+        if matrix.len() != rows.saturating_mul(cols)
+            || xs.len() != count.saturating_mul(cols)
+            || out.len() != count.saturating_mul(rows)
+        {
+            return Err(AxonError::new(ErrorCode::DimensionMismatch));
+        }
+        if count == 0 || rows == 0 {
+            return Ok(());
         }
 
+        if self.max_threads > 1
+            && count.saturating_mul(rows).saturating_mul(cols) >= PARALLEL_WORK_THRESHOLD
+            && count >= 2
+        {
+            let workers = self.max_threads.min(count);
+            let chunk_items = count.div_ceil(workers);
+            std::thread::scope(|scope| {
+                for (chunk_idx, out_chunk) in out.chunks_mut(chunk_items * rows).enumerate() {
+                    let item_start = chunk_idx * chunk_items;
+                    let item_count = out_chunk.len() / rows;
+                    let xs_chunk = &xs[item_start * cols..(item_start + item_count) * cols];
+                    scope.spawn(move || {
+                        for n in 0..item_count {
+                            matvec_rows(
+                                matrix,
+                                cols,
+                                &xs_chunk[n * cols..(n + 1) * cols],
+                                &mut out_chunk[n * rows..(n + 1) * rows],
+                            );
+                        }
+                    });
+                }
+            });
+            return Ok(());
+        }
+
+        for n in 0..count {
+            matvec_rows(
+                matrix,
+                cols,
+                &xs[n * cols..(n + 1) * cols],
+                &mut out[n * rows..(n + 1) * rows],
+            );
+        }
+        Ok(())
+    }
+
+    fn batch_matvec_transpose(
+        &self,
+        matrix: &[f32],
+        rows: usize,
+        cols: usize,
+        xs: &[f32],
+        count: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
+        if matrix.len() != rows.saturating_mul(cols)
+            || xs.len() != count.saturating_mul(rows)
+            || out.len() != count.saturating_mul(cols)
+        {
+            return Err(AxonError::new(ErrorCode::DimensionMismatch));
+        }
+        if count == 0 || cols == 0 {
+            return Ok(());
+        }
+
+        if self.max_threads > 1
+            && count.saturating_mul(rows).saturating_mul(cols) >= PARALLEL_WORK_THRESHOLD
+            && count >= 2
+        {
+            let workers = self.max_threads.min(count);
+            let chunk_items = count.div_ceil(workers);
+            std::thread::scope(|scope| {
+                for (chunk_idx, out_chunk) in out.chunks_mut(chunk_items * cols).enumerate() {
+                    let item_start = chunk_idx * chunk_items;
+                    let item_count = out_chunk.len() / cols;
+                    let xs_chunk = &xs[item_start * rows..(item_start + item_count) * rows];
+                    scope.spawn(move || {
+                        for n in 0..item_count {
+                            matvec_transpose_vec(
+                                matrix,
+                                cols,
+                                &xs_chunk[n * rows..(n + 1) * rows],
+                                &mut out_chunk[n * cols..(n + 1) * cols],
+                            );
+                        }
+                    });
+                }
+            });
+            return Ok(());
+        }
+
+        for n in 0..count {
+            matvec_transpose_vec(
+                matrix,
+                cols,
+                &xs[n * rows..(n + 1) * rows],
+                &mut out[n * cols..(n + 1) * cols],
+            );
+        }
+        Ok(())
+    }
+
+    fn batch_accumulate_outer(
+        &self,
+        dst: &mut [f32],
+        a: &[f32],
+        b: &[f32],
+        rows: usize,
+        cols: usize,
+        count: usize,
+    ) -> Result<()> {
+        if dst.len() != rows.saturating_mul(cols)
+            || a.len() != count.saturating_mul(rows)
+            || b.len() != count.saturating_mul(cols)
+        {
+            return Err(AxonError::new(ErrorCode::DimensionMismatch));
+        }
+        if count == 0 || dst.is_empty() {
+            return Ok(());
+        }
+
+        if self.max_threads > 1
+            && count.saturating_mul(rows).saturating_mul(cols) >= PARALLEL_WORK_THRESHOLD
+            && rows >= 2
+        {
+            let workers = self.max_threads.min(rows);
+            let chunk_rows = rows.div_ceil(workers);
+            std::thread::scope(|scope| {
+                for (chunk_idx, dst_chunk) in dst.chunks_mut(chunk_rows * cols).enumerate() {
+                    let row_start = chunk_idx * chunk_rows;
+                    let chunk_r = dst_chunk.len() / cols;
+                    scope.spawn(move || {
+                        for n in 0..count {
+                            let a_slice = &a[n * rows + row_start..n * rows + row_start + chunk_r];
+                            let b_slice = &b[n * cols..(n + 1) * cols];
+                            accumulate_outer_vec(dst_chunk, a_slice, b_slice, cols);
+                        }
+                    });
+                }
+            });
+            return Ok(());
+        }
+
+        for n in 0..count {
+            accumulate_outer_vec(
+                dst,
+                &a[n * rows..(n + 1) * rows],
+                &b[n * cols..(n + 1) * cols],
+                cols,
+            );
+        }
         Ok(())
     }
 
@@ -173,6 +318,31 @@ impl ComputeBackend for CpuBackend {
         }
 
         Ok(())
+    }
+}
+
+fn matvec_transpose_vec(matrix: &[f32], cols: usize, x: &[f32], out: &mut [f32]) {
+    out.fill(0.0);
+    for (i, &xi) in x.iter().enumerate() {
+        if xi == 0.0 {
+            continue;
+        }
+        let row = &matrix[i * cols..(i + 1) * cols];
+        for j in 0..cols {
+            out[j] += row[j] * xi;
+        }
+    }
+}
+
+fn accumulate_outer_vec(dst: &mut [f32], a: &[f32], b: &[f32], cols: usize) {
+    for (i, &ai) in a.iter().enumerate() {
+        if ai == 0.0 {
+            continue;
+        }
+        let row = &mut dst[i * cols..(i + 1) * cols];
+        for j in 0..cols {
+            row[j] += ai * b[j];
+        }
     }
 }
 

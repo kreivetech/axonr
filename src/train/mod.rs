@@ -455,9 +455,9 @@ impl Trainer {
             .collect();
         let mut acc_mod = ModulationGrads::new(dim)?;
 
-        let mut total_loss = 0.0f32;
-        let mut total_bit_loss = 0.0f32;
-        let mut total_r_loss = 0.0f32;
+        let mut seq_forwards = Vec::with_capacity(batch.len());
+        let mut ys_flat = Vec::with_capacity(total_preds * dim);
+        let mut head_targets = Vec::with_capacity(total_preds);
 
         for &tokens in batch {
             let seq_len = tokens.len();
@@ -469,23 +469,34 @@ impl Trainer {
                     .stack
                     .forward_sequence_with_backend(&xs, tokens, &self.backend)?;
 
-            let mut d_ys = vec![vec![0.0f32; dim]; seq_len];
             for t in 0..pred_count {
+                ys_flat.extend_from_slice(&final_ys[t]);
                 let target_tok = &tokens[t + 1];
-                let (loss_out, mut dy_t) = model.head.loss_and_backward_with_space_and_backend(
-                    &final_ys[t],
-                    &target_tok.coord,
-                    target_tok.leading_space,
-                    &mut acc_head,
-                    &self.backend,
-                )?;
-                total_loss += loss_out.total;
-                total_bit_loss += loss_out.bit_loss;
-                total_r_loss += loss_out.r_loss;
-                for v in &mut dy_t {
-                    *v *= inv_n;
+                head_targets.push((&target_tok.coord, target_tok.leading_space));
+            }
+            seq_forwards.push((tokens, final_ys, traces));
+        }
+
+        let (total_loss, total_bit_loss, total_r_loss, d_ys_flat) =
+            model.head.loss_and_backward_batch_with_space_and_backend(
+                &ys_flat,
+                &head_targets,
+                &mut acc_head,
+                &self.backend,
+            )?;
+
+        let mut dy_offset = 0usize;
+        for (tokens, final_ys, traces) in seq_forwards {
+            let seq_len = tokens.len();
+            let pred_count = seq_len - 1;
+
+            let mut d_ys = vec![vec![0.0f32; dim]; seq_len];
+            for dy_slot in d_ys.iter_mut().take(pred_count) {
+                let src = &d_ys_flat[dy_offset..dy_offset + dim];
+                for (dst, &val) in dy_slot.iter_mut().zip(src.iter()) {
+                    *dst = val * inv_n;
                 }
-                d_ys[t] = dy_t;
+                dy_offset += dim;
             }
 
             let (d_xs, seq_layer_grads) = backward_stack_with_backend(
@@ -518,6 +529,7 @@ impl Trainer {
             &acc_layers,
             &acc_head,
         )?;
+        self.backend.invalidate_cache();
 
         Ok(TrainStepReport {
             step: self.optimizer.step_count(),

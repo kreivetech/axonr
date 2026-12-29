@@ -8,6 +8,7 @@ pub mod projection;
 use crate::backend::{ComputeBackend, CpuBackend};
 use crate::config::ModelConfig;
 use crate::error::{AxonError, ErrorCode, Result};
+use crate::BITMASK_BITS;
 use crate::tokenizer::{Lexicon, SenseCoord};
 
 pub use decode::{
@@ -105,6 +106,65 @@ impl OutputHead {
             backend,
         )?;
         Ok((loss_out, dy))
+    }
+
+    /// Runs batched forward projection, full 66-D hybrid loss, and backward projection
+    /// over `targets.len()` flattened output states `ys_flat` (`targets.len() * dim`),
+    /// returning `(sum_total_loss, sum_bit_loss, sum_r_loss, d_ys_flat)`.
+    pub fn loss_and_backward_batch_with_space_and_backend(
+        &self,
+        ys_flat: &[f32],
+        targets: &[(&crate::tokenizer::SenseCoord, bool)],
+        grads: &mut HeadGrads,
+        backend: &dyn ComputeBackend,
+    ) -> Result<(f32, f32, f32, Vec<f32>)> {
+        let count = targets.len();
+        if count == 0 {
+            return Ok((0.0, 0.0, 0.0, Vec::new()));
+        }
+        let (preds, cache) = self
+            .projection
+            .forward_batch_with_cache(ys_flat, count, backend)?;
+
+        let mut total_loss = 0.0f32;
+        let mut total_bit_loss = 0.0f32;
+        let mut total_r_loss = 0.0f32;
+        let mut d_p_bit_flat = vec![0.0f32; count * BITMASK_BITS];
+        let mut d_p_r = vec![0.0f32; count];
+        let mut d_p_space = vec![0.0f32; count];
+
+        let (bit_chunks, _) = d_p_bit_flat.as_chunks_mut::<BITMASK_BITS>();
+        for (n, ((pred, (target, target_space)), bit_dst)) in preds
+            .iter()
+            .zip(targets.iter().copied())
+            .zip(bit_chunks.iter_mut())
+            .enumerate()
+        {
+            let loss_out = hybrid_loss_with_space(
+                pred,
+                target,
+                target_space,
+                self.lambda,
+                self.huber_delta,
+            )?;
+            total_loss += loss_out.total;
+            total_bit_loss += loss_out.bit_loss;
+            total_r_loss += loss_out.r_loss;
+            bit_dst.copy_from_slice(&loss_out.d_p_bit);
+            d_p_r[n] = loss_out.d_p_r;
+            d_p_space[n] = loss_out.d_p_space;
+        }
+
+        let dy_flat = self.projection.backward_batch_with_cache(
+            ys_flat,
+            &cache,
+            &d_p_bit_flat,
+            &d_p_r,
+            &d_p_space,
+            grads,
+            backend,
+        )?;
+        Ok((total_loss, total_bit_loss, total_r_loss, dy_flat))
     }
 
     /// Runs forward projection, full 66-D hybrid loss (including structural `leading_space`),

@@ -160,9 +160,101 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// Portable WGSL compute shader for batched `out[n] = matrix * xs[n]` over `count` vectors.
+pub const WGSL_BATCH_MATVEC: &str = r#"
+struct BatchDims {
+    rows: u32,
+    cols: u32,
+    count: u32,
+    _pad0: u32,
+};
+
+@group(0) @binding(0) var<uniform> dims: BatchDims;
+@group(0) @binding(1) var<storage, read> matrix: array<f32>;
+@group(0) @binding(2) var<storage, read> xs: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let row = gid.x;
+    let n = gid.y;
+    if (row >= dims.rows || n >= dims.count) {
+        return;
+    }
+    var acc: f32 = 0.0;
+    let m_base = row * dims.cols;
+    let x_base = n * dims.cols;
+    for (var j: u32 = 0u; j < dims.cols; j = j + 1u) {
+        acc = acc + matrix[m_base + j] * xs[x_base + j];
+    }
+    out[n * dims.rows + row] = acc;
+}
+"#;
+
+/// Portable WGSL compute shader for batched `out[n] = matrix^T * xs[n]` over `count` vectors.
+pub const WGSL_BATCH_MATVEC_TRANSPOSE: &str = r#"
+struct BatchDims {
+    rows: u32,
+    cols: u32,
+    count: u32,
+    _pad0: u32,
+};
+
+@group(0) @binding(0) var<uniform> dims: BatchDims;
+@group(0) @binding(1) var<storage, read> matrix: array<f32>;
+@group(0) @binding(2) var<storage, read> xs: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let col = gid.x;
+    let n = gid.y;
+    if (col >= dims.cols || n >= dims.count) {
+        return;
+    }
+    var acc: f32 = 0.0;
+    let x_base = n * dims.rows;
+    for (var i: u32 = 0u; i < dims.rows; i = i + 1u) {
+        acc = acc + matrix[i * dims.cols + col] * xs[x_base + i];
+    }
+    out[n * dims.cols + col] = acc;
+}
+"#;
+
+/// Portable WGSL compute shader for batched outer-product accumulation `dst += sum_n a[n] * b[n]^T`.
+pub const WGSL_BATCH_OUTER_ACC: &str = r#"
+struct BatchDims {
+    rows: u32,
+    cols: u32,
+    count: u32,
+    _pad0: u32,
+};
+
+@group(0) @binding(0) var<uniform> dims: BatchDims;
+@group(0) @binding(1) var<storage, read> a: array<f32>;
+@group(0) @binding(2) var<storage, read> b: array<f32>;
+@group(0) @binding(3) var<storage, read_write> dst: array<f32>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let row = gid.y;
+    let col = gid.x;
+    if (row >= dims.rows || col >= dims.cols) {
+        return;
+    }
+    var acc: f32 = 0.0;
+    for (var n: u32 = 0u; n < dims.count; n = n + 1u) {
+        acc = acc + a[n * dims.rows + row] * b[n * dims.cols + col];
+    }
+    let idx = row * dims.cols + col;
+    dst[idx] = dst[idx] + acc;
+}
+"#;
+
 #[cfg(feature = "wgpu")]
 mod imp {
     use super::*;
+    use crate::backend::gpu_cache::WeightCache;
     use bytemuck::{Pod, Zeroable};
     use std::sync::{Arc, Mutex, OnceLock};
 
@@ -194,12 +286,16 @@ mod imp {
         matvec_pipe: wgpu::ComputePipeline,
         matvec_t_pipe: wgpu::ComputePipeline,
         outer_pipe: wgpu::ComputePipeline,
+        batch_matvec_pipe: wgpu::ComputePipeline,
+        batch_matvec_t_pipe: wgpu::ComputePipeline,
+        batch_outer_pipe: wgpu::ComputePipeline,
         jaccard_pipe: wgpu::ComputePipeline,
         scan_pipe: wgpu::ComputePipeline,
         adapter_name: String,
         is_integrated: bool,
         max_storage_bytes: usize,
         scratch: Mutex<Option<ScratchPool>>,
+        weight_cache: Mutex<WeightCache>,
     }
 
     static GLOBAL_GPU: OnceLock<Option<GpuBackend>> = OnceLock::new();
@@ -281,6 +377,16 @@ mod imp {
             let matvec_pipe = build_pipeline(&device, &pl_4, "matvec", WGSL_MATVEC);
             let matvec_t_pipe = build_pipeline(&device, &pl_4, "matvec_t", WGSL_MATVEC_TRANSPOSE);
             let outer_pipe = build_pipeline(&device, &pl_4, "outer_acc", WGSL_OUTER_ACC);
+            let batch_matvec_pipe =
+                build_pipeline(&device, &pl_4, "batch_matvec", WGSL_BATCH_MATVEC);
+            let batch_matvec_t_pipe = build_pipeline(
+                &device,
+                &pl_4,
+                "batch_matvec_t",
+                WGSL_BATCH_MATVEC_TRANSPOSE,
+            );
+            let batch_outer_pipe =
+                build_pipeline(&device, &pl_4, "batch_outer_acc", WGSL_BATCH_OUTER_ACC);
             let jaccard_pipe = build_pipeline(&device, &pl_3, "jaccard", WGSL_BITMASK_JACCARD);
             let scan_pipe = build_pipeline(&device, &pl_4, "linear_scan", WGSL_LINEAR_SCAN);
 
@@ -293,12 +399,16 @@ mod imp {
                     matvec_pipe,
                     matvec_t_pipe,
                     outer_pipe,
+                    batch_matvec_pipe,
+                    batch_matvec_t_pipe,
+                    batch_outer_pipe,
                     jaccard_pipe,
                     scan_pipe,
                     adapter_name: info.name,
                     is_integrated,
                     max_storage_bytes,
                     scratch: Mutex::new(None),
+                    weight_cache: Mutex::new(WeightCache::new(max_storage_bytes)),
                 }),
             })
         }
@@ -318,6 +428,7 @@ mod imp {
             self.inner.max_storage_bytes
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn dispatch_4(
             &self,
             pipeline: &wgpu::ComputePipeline,
@@ -343,12 +454,75 @@ mod imp {
                 .map_err(|_| AxonError::new(ErrorCode::BackendExecutionFailed))?;
             let pool = ensure_scratch(&self.inner.device, &mut guard, in1_len, in2_len, out_len);
 
-            self.inner
-                .queue
-                .write_buffer(&pool.uniform_buf, 0, bytemuck::bytes_of(&uniform));
             if !in1.is_empty() {
                 self.inner.queue.write_buffer(&pool.in1_buf, 0, in1);
             }
+            self.dispatch_4_pool(
+                pipeline, uniform, None, in2, init_out, out_len, wg, pool,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn dispatch_4_cached(
+            &self,
+            pipeline: &wgpu::ComputePipeline,
+            uniform: Uniform4U32,
+            matrix: &[f32],
+            in2: &[u8],
+            init_out: Option<&[u8]>,
+            out_bytes: u64,
+            wg: (u32, u32, u32),
+        ) -> Result<Vec<f32>> {
+            let max_b = self.inner.max_storage_bytes as u64;
+            let in2_len = (in2.len() as u64).max(4);
+            let out_len = out_bytes.max(4);
+            if in2_len > max_b || out_len > max_b {
+                return Err(AxonError::new(ErrorCode::BackendExecutionFailed));
+            }
+
+            let weight_buf = {
+                let mut cache = self
+                    .inner
+                    .weight_cache
+                    .lock()
+                    .map_err(|_| AxonError::new(ErrorCode::BackendExecutionFailed))?;
+                cache.get_or_upload(&self.inner.device, &self.inner.queue, matrix)?
+            };
+
+            let mut guard = self
+                .inner
+                .scratch
+                .lock()
+                .map_err(|_| AxonError::new(ErrorCode::BackendExecutionFailed))?;
+            let pool = ensure_scratch(&self.inner.device, &mut guard, 4, in2_len, out_len);
+            self.dispatch_4_pool(
+                pipeline,
+                uniform,
+                Some(&weight_buf),
+                in2,
+                init_out,
+                out_len,
+                wg,
+                pool,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn dispatch_4_pool(
+            &self,
+            pipeline: &wgpu::ComputePipeline,
+            uniform: Uniform4U32,
+            cached_in1: Option<&wgpu::Buffer>,
+            in2: &[u8],
+            init_out: Option<&[u8]>,
+            out_len: u64,
+            wg: (u32, u32, u32),
+            pool: &ScratchPool,
+        ) -> Result<Vec<f32>> {
+            let in1_buf = cached_in1.unwrap_or(&pool.in1_buf);
+            self.inner
+                .queue
+                .write_buffer(&pool.uniform_buf, 0, bytemuck::bytes_of(&uniform));
             if !in2.is_empty() {
                 self.inner.queue.write_buffer(&pool.in2_buf, 0, in2);
             }
@@ -371,7 +545,7 @@ mod imp {
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
-                            resource: pool.in1_buf.as_entire_binding(),
+                            resource: in1_buf.as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
                             binding: 2,
@@ -478,10 +652,10 @@ mod imp {
                 c: 0,
                 d: 0,
             };
-            let res = self.dispatch_4(
+            let res = self.dispatch_4_cached(
                 &self.inner.matvec_pipe,
                 uniform,
-                bytemuck::cast_slice(matrix),
+                matrix,
                 bytemuck::cast_slice(x),
                 None,
                 (rows * std::mem::size_of::<f32>()) as u64,
@@ -512,10 +686,10 @@ mod imp {
                 c: 0,
                 d: 0,
             };
-            let res = self.dispatch_4(
+            let res = self.dispatch_4_cached(
                 &self.inner.matvec_t_pipe,
                 uniform,
-                bytemuck::cast_slice(matrix),
+                matrix,
                 bytemuck::cast_slice(x),
                 None,
                 (cols * std::mem::size_of::<f32>()) as u64,
@@ -632,6 +806,126 @@ mod imp {
             )?;
             out.copy_from_slice(&res[..out.len()]);
             Ok(())
+        }
+
+        fn batch_matvec(
+            &self,
+            matrix: &[f32],
+            rows: usize,
+            cols: usize,
+            xs: &[f32],
+            count: usize,
+            out: &mut [f32],
+        ) -> Result<()> {
+            if matrix.len() != rows.saturating_mul(cols)
+                || xs.len() != count.saturating_mul(cols)
+                || out.len() != count.saturating_mul(rows)
+            {
+                return Err(AxonError::new(ErrorCode::DimensionMismatch));
+            }
+            if count == 0 || rows == 0 {
+                return Ok(());
+            }
+
+            let uniform = Uniform4U32 {
+                a: rows as u32,
+                b: cols as u32,
+                c: count as u32,
+                d: 0,
+            };
+            let res = self.dispatch_4_cached(
+                &self.inner.batch_matvec_pipe,
+                uniform,
+                matrix,
+                bytemuck::cast_slice(xs),
+                None,
+                std::mem::size_of_val(out) as u64,
+                ((rows as u32).div_ceil(16), (count as u32).div_ceil(16), 1),
+            )?;
+            out.copy_from_slice(&res[..out.len()]);
+            Ok(())
+        }
+
+        fn batch_matvec_transpose(
+            &self,
+            matrix: &[f32],
+            rows: usize,
+            cols: usize,
+            xs: &[f32],
+            count: usize,
+            out: &mut [f32],
+        ) -> Result<()> {
+            if matrix.len() != rows.saturating_mul(cols)
+                || xs.len() != count.saturating_mul(rows)
+                || out.len() != count.saturating_mul(cols)
+            {
+                return Err(AxonError::new(ErrorCode::DimensionMismatch));
+            }
+            if count == 0 || cols == 0 {
+                return Ok(());
+            }
+
+            let uniform = Uniform4U32 {
+                a: rows as u32,
+                b: cols as u32,
+                c: count as u32,
+                d: 0,
+            };
+            let res = self.dispatch_4_cached(
+                &self.inner.batch_matvec_t_pipe,
+                uniform,
+                matrix,
+                bytemuck::cast_slice(xs),
+                None,
+                std::mem::size_of_val(out) as u64,
+                ((cols as u32).div_ceil(16), (count as u32).div_ceil(16), 1),
+            )?;
+            out.copy_from_slice(&res[..out.len()]);
+            Ok(())
+        }
+
+        fn batch_accumulate_outer(
+            &self,
+            dst: &mut [f32],
+            a: &[f32],
+            b: &[f32],
+            rows: usize,
+            cols: usize,
+            count: usize,
+        ) -> Result<()> {
+            if dst.len() != rows.saturating_mul(cols)
+                || a.len() != count.saturating_mul(rows)
+                || b.len() != count.saturating_mul(cols)
+            {
+                return Err(AxonError::new(ErrorCode::DimensionMismatch));
+            }
+            if count == 0 || dst.is_empty() {
+                return Ok(());
+            }
+
+            let uniform = Uniform4U32 {
+                a: rows as u32,
+                b: cols as u32,
+                c: count as u32,
+                d: 0,
+            };
+            let res = self.dispatch_4(
+                &self.inner.batch_outer_pipe,
+                uniform,
+                bytemuck::cast_slice(a),
+                bytemuck::cast_slice(b),
+                Some(bytemuck::cast_slice(dst)),
+                std::mem::size_of_val(dst) as u64,
+                ((cols as u32).div_ceil(16), (rows as u32).div_ceil(16), 1),
+            )?;
+            dst.copy_from_slice(&res[..dst.len()]);
+            Ok(())
+        }
+
+        fn invalidate_cache(&self) {
+            if let Ok(mut cache) = self.inner.weight_cache.lock() {
+                cache.invalidate_all();
+            }
         }
     }
 

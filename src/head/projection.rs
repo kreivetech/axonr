@@ -16,6 +16,15 @@ use crate::error::{AxonError, ErrorCode, Result};
 
 type HiddenActivations = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
 
+/// Cached intermediate activations for a batched [`CrossHead`] forward/backward pass.
+#[derive(Debug, Clone)]
+pub(crate) struct BatchHeadCache {
+    pre1: Vec<f32>,
+    h1: Vec<f32>,
+    pre2: Vec<f32>,
+    h2: Vec<f32>,
+}
+
 /// Raw pre-clip 66-D coordinate prediction emitted by [`CrossHead::forward`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HeadPrediction {
@@ -326,6 +335,231 @@ impl CrossHead {
         backend.matvec_transpose(&self.w_mix, self.dim, self.dim, &d_pre1, &mut dy_mix)?;
         for j in 0..self.dim {
             dh1[j] += dy_mix[j];
+        }
+
+        Ok(dh1)
+    }
+
+    pub(crate) fn forward_batch_with_cache(
+        &self,
+        ys_flat: &[f32],
+        count: usize,
+        backend: &dyn ComputeBackend,
+    ) -> Result<(Vec<HeadPrediction>, BatchHeadCache)> {
+        if ys_flat.len() != count.saturating_mul(self.dim) {
+            return Err(AxonError::new(ErrorCode::DimensionMismatch));
+        }
+        if count == 0 {
+            return Ok((
+                Vec::new(),
+                BatchHeadCache {
+                    pre1: Vec::new(),
+                    h1: Vec::new(),
+                    pre2: Vec::new(),
+                    h2: Vec::new(),
+                },
+            ));
+        }
+
+        let total_elems = count * self.dim;
+        let mut pre1 = vec![0.0f32; total_elems];
+        backend.batch_matvec(&self.w_mix, self.dim, self.dim, ys_flat, count, &mut pre1)?;
+        let mut h1 = vec![0.0f32; total_elems];
+        for n in 0..count {
+            let base = n * self.dim;
+            for j in 0..self.dim {
+                let p = pre1[base + j] + self.b_mix[j];
+                pre1[base + j] = p;
+                h1[base + j] = ys_flat[base + j] + p / (1.0 + p.abs());
+            }
+        }
+
+        let mut pre2 = vec![0.0f32; total_elems];
+        backend.batch_matvec(&self.w_mix2, self.dim, self.dim, &h1, count, &mut pre2)?;
+        let mut h2 = vec![0.0f32; total_elems];
+        for n in 0..count {
+            let base = n * self.dim;
+            for j in 0..self.dim {
+                let p = pre2[base + j] + self.b_mix2[j];
+                pre2[base + j] = p;
+                h2[base + j] = h1[base + j] + p / (1.0 + p.abs());
+            }
+        }
+
+        let mut bit_logits_flat = vec![0.0f32; count * BITMASK_BITS];
+        backend.batch_matvec(
+            &self.w_bit,
+            BITMASK_BITS,
+            self.dim,
+            &h2,
+            count,
+            &mut bit_logits_flat,
+        )?;
+
+        let mut preds = Vec::with_capacity(count);
+        for n in 0..count {
+            let mut bit_logits = [0.0f32; BITMASK_BITS];
+            let b_base = n * BITMASK_BITS;
+            for j in 0..BITMASK_BITS {
+                bit_logits[j] = bit_logits_flat[b_base + j] + self.d_bit[j];
+            }
+            let h_base = n * self.dim;
+            let mut r_pred = self.d_r;
+            let mut space_logit = self.d_space;
+            for j in 0..self.dim {
+                let hj = h2[h_base + j];
+                r_pred += self.w_r[j] * hj;
+                space_logit += self.w_space[j] * hj;
+            }
+            preds.push(HeadPrediction {
+                bit_logits,
+                r_pred,
+                space_logit,
+            });
+        }
+
+        Ok((preds, BatchHeadCache { pre1, h1, pre2, h2 }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn backward_batch_with_cache(
+        &self,
+        ys_flat: &[f32],
+        cache: &BatchHeadCache,
+        d_p_bit_flat: &[f32],
+        d_p_r: &[f32],
+        d_p_space: &[f32],
+        grads: &mut HeadGrads,
+        backend: &dyn ComputeBackend,
+    ) -> Result<Vec<f32>> {
+        let count = d_p_r.len();
+        let total_elems = count.saturating_mul(self.dim);
+        if ys_flat.len() != total_elems
+            || cache.pre1.len() != total_elems
+            || cache.h1.len() != total_elems
+            || cache.pre2.len() != total_elems
+            || cache.h2.len() != total_elems
+            || d_p_bit_flat.len() != count.saturating_mul(BITMASK_BITS)
+            || d_p_space.len() != count
+            || grads.d_w_r.len() != self.dim
+            || grads.d_w_space.len() != self.dim
+            || grads.d_w_mix.len() != self.dim * self.dim
+            || grads.d_b_mix.len() != self.dim
+            || grads.d_w_mix2.len() != self.dim * self.dim
+            || grads.d_b_mix2.len() != self.dim
+        {
+            return Err(AxonError::new(ErrorCode::DimensionMismatch));
+        }
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+
+        for n in 0..count {
+            let b_base = n * BITMASK_BITS;
+            for j in 0..BITMASK_BITS {
+                grads.d_d_bit[j] += d_p_bit_flat[b_base + j];
+            }
+        }
+
+        backend.batch_accumulate_outer(
+            &mut grads.d_w_bit,
+            d_p_bit_flat,
+            &cache.h2,
+            BITMASK_BITS,
+            self.dim,
+            count,
+        )?;
+        let mut dh2 = vec![0.0f32; total_elems];
+        backend.batch_matvec_transpose(
+            &self.w_bit,
+            BITMASK_BITS,
+            self.dim,
+            d_p_bit_flat,
+            count,
+            &mut dh2,
+        )?;
+
+        for n in 0..count {
+            let dr = d_p_r[n];
+            let ds = d_p_space[n];
+            grads.d_d_r += dr;
+            grads.d_d_space += ds;
+            if dr != 0.0 || ds != 0.0 {
+                let base = n * self.dim;
+                for j in 0..self.dim {
+                    let hj = cache.h2[base + j];
+                    if dr != 0.0 {
+                        grads.d_w_r[j] += dr * hj;
+                        dh2[base + j] += self.w_r[j] * dr;
+                    }
+                    if ds != 0.0 {
+                        grads.d_w_space[j] += ds * hj;
+                        dh2[base + j] += self.w_space[j] * ds;
+                    }
+                }
+            }
+        }
+
+        let mut d_pre2 = vec![0.0f32; total_elems];
+        for n in 0..count {
+            let base = n * self.dim;
+            for j in 0..self.dim {
+                let denom = 1.0 + cache.pre2[base + j].abs();
+                let dp = dh2[base + j] / (denom * denom);
+                d_pre2[base + j] = dp;
+                grads.d_b_mix2[j] += dp;
+            }
+        }
+        backend.batch_accumulate_outer(
+            &mut grads.d_w_mix2,
+            &d_pre2,
+            &cache.h1,
+            self.dim,
+            self.dim,
+            count,
+        )?;
+        let mut dh1 = vec![0.0f32; total_elems];
+        backend.batch_matvec_transpose(
+            &self.w_mix2,
+            self.dim,
+            self.dim,
+            &d_pre2,
+            count,
+            &mut dh1,
+        )?;
+        for i in 0..total_elems {
+            dh1[i] += dh2[i];
+        }
+
+        let mut d_pre1 = vec![0.0f32; total_elems];
+        for n in 0..count {
+            let base = n * self.dim;
+            for j in 0..self.dim {
+                let denom = 1.0 + cache.pre1[base + j].abs();
+                let dp = dh1[base + j] / (denom * denom);
+                d_pre1[base + j] = dp;
+                grads.d_b_mix[j] += dp;
+            }
+        }
+        backend.batch_accumulate_outer(
+            &mut grads.d_w_mix,
+            &d_pre1,
+            ys_flat,
+            self.dim,
+            self.dim,
+            count,
+        )?;
+        let mut dy_mix = vec![0.0f32; total_elems];
+        backend.batch_matvec_transpose(
+            &self.w_mix,
+            self.dim,
+            self.dim,
+            &d_pre1,
+            count,
+            &mut dy_mix,
+        )?;
+        for i in 0..total_elems {
+            dh1[i] += dy_mix[i];
         }
 
         Ok(dh1)

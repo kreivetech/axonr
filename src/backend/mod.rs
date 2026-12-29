@@ -5,9 +5,11 @@
 
 pub mod cpu;
 pub mod gpu;
+#[cfg(feature = "wgpu")]
+mod gpu_cache;
 pub mod hardware;
 
-use crate::error::Result;
+use crate::error::{AxonError, ErrorCode, Result};
 
 pub use cpu::CpuBackend;
 pub use gpu::GpuBackend;
@@ -103,6 +105,58 @@ impl ComputeBackend for ActiveBackend {
             Self::Gpu(b) => b.linear_prefix_scan(decay, inputs, initial, out),
         }
     }
+
+    fn batch_matvec(
+        &self,
+        matrix: &[f32],
+        rows: usize,
+        cols: usize,
+        xs: &[f32],
+        count: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
+        match self {
+            Self::Cpu(b) => b.batch_matvec(matrix, rows, cols, xs, count, out),
+            Self::Gpu(b) => b.batch_matvec(matrix, rows, cols, xs, count, out),
+        }
+    }
+
+    fn batch_matvec_transpose(
+        &self,
+        matrix: &[f32],
+        rows: usize,
+        cols: usize,
+        xs: &[f32],
+        count: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
+        match self {
+            Self::Cpu(b) => b.batch_matvec_transpose(matrix, rows, cols, xs, count, out),
+            Self::Gpu(b) => b.batch_matvec_transpose(matrix, rows, cols, xs, count, out),
+        }
+    }
+
+    fn batch_accumulate_outer(
+        &self,
+        dst: &mut [f32],
+        a: &[f32],
+        b: &[f32],
+        rows: usize,
+        cols: usize,
+        count: usize,
+    ) -> Result<()> {
+        match self {
+            Self::Cpu(bk) => bk.batch_accumulate_outer(dst, a, b, rows, cols, count),
+            Self::Gpu(bk) => bk.batch_accumulate_outer(dst, a, b, rows, cols, count),
+        }
+    }
+
+    fn invalidate_cache(&self) {
+        match self {
+            Self::Cpu(b) => b.invalidate_cache(),
+            Self::Gpu(b) => b.invalidate_cache(),
+        }
+    }
 }
 
 /// Target execution hardware class.
@@ -176,4 +230,92 @@ pub trait ComputeBackend {
         initial: &[f32],
         out: &mut [f32],
     ) -> Result<()>;
+
+    /// Computes batched matrix-vector products `out[n] = matrix * xs[n]` for `count` flattened
+    /// vectors (`xs.len() == count * cols`, `out.len() == count * rows`).
+    fn batch_matvec(
+        &self,
+        matrix: &[f32],
+        rows: usize,
+        cols: usize,
+        xs: &[f32],
+        count: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
+        if matrix.len() != rows.saturating_mul(cols)
+            || xs.len() != count.saturating_mul(cols)
+            || out.len() != count.saturating_mul(rows)
+        {
+            return Err(AxonError::new(ErrorCode::DimensionMismatch));
+        }
+        for n in 0..count {
+            self.matvec(
+                matrix,
+                rows,
+                cols,
+                &xs[n * cols..(n + 1) * cols],
+                &mut out[n * rows..(n + 1) * rows],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Computes batched transposed matrix-vector products `out[n] = matrix^T * xs[n]` for `count`
+    /// flattened vectors (`xs.len() == count * rows`, `out.len() == count * cols`).
+    fn batch_matvec_transpose(
+        &self,
+        matrix: &[f32],
+        rows: usize,
+        cols: usize,
+        xs: &[f32],
+        count: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
+        if matrix.len() != rows.saturating_mul(cols)
+            || xs.len() != count.saturating_mul(rows)
+            || out.len() != count.saturating_mul(cols)
+        {
+            return Err(AxonError::new(ErrorCode::DimensionMismatch));
+        }
+        for n in 0..count {
+            self.matvec_transpose(
+                matrix,
+                rows,
+                cols,
+                &xs[n * rows..(n + 1) * rows],
+                &mut out[n * cols..(n + 1) * cols],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Accumulates batched outer products `dst += sum_{n=0..count} a[n] * b[n]^T` for flattened
+    /// `a` (`count * rows`) and `b` (`count * cols`) into row-major `dst` (`rows * cols`).
+    fn batch_accumulate_outer(
+        &self,
+        dst: &mut [f32],
+        a: &[f32],
+        b: &[f32],
+        rows: usize,
+        cols: usize,
+        count: usize,
+    ) -> Result<()> {
+        if dst.len() != rows.saturating_mul(cols)
+            || a.len() != count.saturating_mul(rows)
+            || b.len() != count.saturating_mul(cols)
+        {
+            return Err(AxonError::new(ErrorCode::DimensionMismatch));
+        }
+        for n in 0..count {
+            self.accumulate_outer(
+                dst,
+                &a[n * rows..(n + 1) * rows],
+                &b[n * cols..(n + 1) * cols],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Marks any backend-side cached weight buffers as stale after parameter updates.
+    fn invalidate_cache(&self) {}
 }
