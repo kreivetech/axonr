@@ -160,7 +160,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-/// Portable WGSL compute shader for batched `out[n] = matrix * xs[n]` over `count` vectors.
+/// Portable WGSL compute shader for batched `out[n] = matrix * xs[n]` over `count` vectors
+/// using 16x16 workgroup shared-memory tiling.
 pub const WGSL_BATCH_MATVEC: &str = r#"
 struct BatchDims {
     rows: u32,
@@ -174,24 +175,46 @@ struct BatchDims {
 @group(0) @binding(2) var<storage, read> xs: array<f32>;
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
 
+var<workgroup> tile_m: array<f32, 256>;
+var<workgroup> tile_x: array<f32, 256>;
+
 @compute @workgroup_size(16, 16, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
     let row = gid.x;
     let n = gid.y;
-    if (row >= dims.rows || n >= dims.count) {
-        return;
-    }
     var acc: f32 = 0.0;
-    let m_base = row * dims.cols;
-    let x_base = n * dims.cols;
-    for (var j: u32 = 0u; j < dims.cols; j = j + 1u) {
-        acc = acc + matrix[m_base + j] * xs[x_base + j];
+    for (var t: u32 = 0u; t < dims.cols; t = t + 16u) {
+        let m_col = t + lid.y;
+        var m_val: f32 = 0.0;
+        if (row < dims.rows && m_col < dims.cols) {
+            m_val = matrix[row * dims.cols + m_col];
+        }
+        tile_m[lid.x * 16u + lid.y] = m_val;
+
+        let x_col = t + lid.x;
+        var x_val: f32 = 0.0;
+        if (n < dims.count && x_col < dims.cols) {
+            x_val = xs[n * dims.cols + x_col];
+        }
+        tile_x[lid.y * 16u + lid.x] = x_val;
+
+        workgroupBarrier();
+        for (var k: u32 = 0u; k < 16u; k = k + 1u) {
+            acc = acc + tile_m[lid.x * 16u + k] * tile_x[lid.y * 16u + k];
+        }
+        workgroupBarrier();
     }
-    out[n * dims.rows + row] = acc;
+    if (row < dims.rows && n < dims.count) {
+        out[n * dims.rows + row] = acc;
+    }
 }
 "#;
 
-/// Portable WGSL compute shader for batched `out[n] = matrix^T * xs[n]` over `count` vectors.
+/// Portable WGSL compute shader for batched `out[n] = matrix^T * xs[n]` over `count` vectors
+/// using 16x16 workgroup shared-memory tiling.
 pub const WGSL_BATCH_MATVEC_TRANSPOSE: &str = r#"
 struct BatchDims {
     rows: u32,
@@ -205,23 +228,46 @@ struct BatchDims {
 @group(0) @binding(2) var<storage, read> xs: array<f32>;
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
 
+var<workgroup> tile_m: array<f32, 256>;
+var<workgroup> tile_x: array<f32, 256>;
+
 @compute @workgroup_size(16, 16, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
     let col = gid.x;
     let n = gid.y;
-    if (col >= dims.cols || n >= dims.count) {
-        return;
-    }
     var acc: f32 = 0.0;
-    let x_base = n * dims.rows;
-    for (var i: u32 = 0u; i < dims.rows; i = i + 1u) {
-        acc = acc + matrix[i * dims.cols + col] * xs[x_base + i];
+    for (var t: u32 = 0u; t < dims.rows; t = t + 16u) {
+        let m_row = t + lid.y;
+        var m_val: f32 = 0.0;
+        if (m_row < dims.rows && col < dims.cols) {
+            m_val = matrix[m_row * dims.cols + col];
+        }
+        tile_m[lid.y * 16u + lid.x] = m_val;
+
+        let x_row = t + lid.x;
+        var x_val: f32 = 0.0;
+        if (n < dims.count && x_row < dims.rows) {
+            x_val = xs[n * dims.rows + x_row];
+        }
+        tile_x[lid.y * 16u + lid.x] = x_val;
+
+        workgroupBarrier();
+        for (var k: u32 = 0u; k < 16u; k = k + 1u) {
+            acc = acc + tile_m[k * 16u + lid.x] * tile_x[lid.y * 16u + k];
+        }
+        workgroupBarrier();
     }
-    out[n * dims.cols + col] = acc;
+    if (col < dims.cols && n < dims.count) {
+        out[n * dims.cols + col] = acc;
+    }
 }
 "#;
 
-/// Portable WGSL compute shader for batched outer-product accumulation `dst += sum_n a[n] * b[n]^T`.
+/// Portable WGSL compute shader for batched outer-product accumulation `dst += sum_n a[n] * b[n]^T`
+/// using 16x16 workgroup shared-memory tiling.
 pub const WGSL_BATCH_OUTER_ACC: &str = r#"
 struct BatchDims {
     rows: u32,
@@ -235,19 +281,42 @@ struct BatchDims {
 @group(0) @binding(2) var<storage, read> b: array<f32>;
 @group(0) @binding(3) var<storage, read_write> dst: array<f32>;
 
+var<workgroup> tile_a: array<f32, 256>;
+var<workgroup> tile_b: array<f32, 256>;
+
 @compute @workgroup_size(16, 16, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
     let row = gid.y;
     let col = gid.x;
-    if (row >= dims.rows || col >= dims.cols) {
-        return;
-    }
     var acc: f32 = 0.0;
-    for (var n: u32 = 0u; n < dims.count; n = n + 1u) {
-        acc = acc + a[n * dims.rows + row] * b[n * dims.cols + col];
+    for (var t: u32 = 0u; t < dims.count; t = t + 16u) {
+        let a_n = t + lid.x;
+        var a_val: f32 = 0.0;
+        if (a_n < dims.count && row < dims.rows) {
+            a_val = a[a_n * dims.rows + row];
+        }
+        tile_a[lid.y * 16u + lid.x] = a_val;
+
+        let b_n = t + lid.y;
+        var b_val: f32 = 0.0;
+        if (b_n < dims.count && col < dims.cols) {
+            b_val = b[b_n * dims.cols + col];
+        }
+        tile_b[lid.y * 16u + lid.x] = b_val;
+
+        workgroupBarrier();
+        for (var k: u32 = 0u; k < 16u; k = k + 1u) {
+            acc = acc + tile_a[lid.y * 16u + k] * tile_b[k * 16u + lid.x];
+        }
+        workgroupBarrier();
     }
-    let idx = row * dims.cols + col;
-    dst[idx] = dst[idx] + acc;
+    if (row < dims.rows && col < dims.cols) {
+        let idx = row * dims.cols + col;
+        dst[idx] = dst[idx] + acc;
+    }
 }
 "#;
 
