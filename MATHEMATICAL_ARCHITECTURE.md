@@ -1,6 +1,16 @@
+---
+title: "Mathematical Architecture of axonr"
+version: "0.3.0"
+author: "Kreive Tech <contact@kreive.com.br>"
+organization: "Kreive Tech"
+homepage: "https://kreive.com.br"
+repository: "https://github.com/kreivetech/axonr"
+license: "MIT-based custom license (see LICENSE)"
+---
+
 # Mathematical Architecture of `axonr`
 
-This document defines the exact end-to-end mathematical formulation of the `axonr` engine (`v0.2`), from raw text tokenization to reversible training and microsecond inference on CPUs, integrated GPUs (iGPUs), and consumer GPUs.
+> Copyright (c) Kreive Tech (`https://kreive.com.br`). Proprietary mathematical architecture and formulation of the `axonr` engine (`v0.3.0`), from raw text tokenization to reversible training and microsecond inference on CPUs, integrated GPUs (iGPUs), and consumer GPUs.
 
 ---
 

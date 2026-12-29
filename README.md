@@ -112,6 +112,25 @@ fn stream_and_save(model: &mut AxonModel, tokenizer: &mut HybridTokenizer) -> ax
 }
 ```
 
+### 3. Reasoning Tokens (`<think>`, `</think>`) & Unbounded `<eos>` Generation
+
+```rust
+use axonr::ModelConfig;
+use axonr::tokenizer::HybridTokenizer;
+use axonr::train::AxonModel;
+
+fn generate_reasoning(model: &mut AxonModel, cfg: &ModelConfig) -> axonr::Result<String> {
+    let mut tok = HybridTokenizer::with_defaults(cfg)?;
+    tok.register_special_token("<think>")?;
+    tok.register_special_token("</think>")?;
+    tok.register_special_token("<eos>")?;
+
+    // Set `cfg.context_decay = 0.99` when training long reasoning chains.
+    let prompt = tok.tokenize("en", "user: sum two and three assistant:")?;
+    model.generate_until_eos(&prompt, &mut tok, "en", "<eos>", None)
+}
+```
+
 ## Architecture
 
 ```text
