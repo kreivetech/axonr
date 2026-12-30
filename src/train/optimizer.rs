@@ -270,8 +270,8 @@ pub struct FactoredOptimizer {
     dim: usize,
     layer_states: Vec<LayerOptimState>,
     head_state: HeadOptimState,
-    v_gamma: HashMap<u16, VectorRmsState>,
-    v_beta: HashMap<u16, VectorRmsState>,
+    v_gamma: HashMap<u32, VectorRmsState>,
+    v_beta: HashMap<u32, VectorRmsState>,
     step_count: u64,
 }
 

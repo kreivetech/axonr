@@ -13,30 +13,30 @@ use crate::error::{AxonError, ErrorCode, Result};
 /// Fixed 16-byte hybrid semantic coordinate emitted by Phase 1 tokenization.
 ///
 /// Layout is `#[repr(C)]` to guarantee deterministic size and cache-line packing:
-/// - `category` (`u16`): macro category index in the dynamic set `C`
-/// - `subcategory` (`u16`): subcategory index in the dynamic set `S`
+/// - `category` (`u32`): macro category index in the dynamic set `C`
+/// - `subcategory` (`u32`): subcategory index in the dynamic set `S`
 /// - `coord` (`f32`): fine intra-subcategory coordinate `r` in `[0, 1)`
 /// - `bitmask` (`u64`): 64-bit semantic trait signature for fast cross-subcategory proximity
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SenseCoord {
     /// Macro category identifier `c` in `C`.
-    pub category: u16,
+    pub category: u32,
     /// Subcategory identifier `s` in `S`.
-    pub subcategory: u16,
+    pub subcategory: u32,
     /// Fine intra-subcategory continuous coordinate `r` in `[0.0, 1.0)`.
     pub coord: f32,
     /// 64-bit semantic signature `b` used for `AND + POPCNT` cross-proximity.
     pub bitmask: u64,
 }
 
-const _: () = assert!(std::mem::size_of::<SenseCoord>() == 16);
+const _: () = assert!(std::mem::size_of::<SenseCoord>() == 24);
 
 impl SenseCoord {
-    /// Constructs a validated 16-byte `SenseCoord`.
+    /// Constructs a validated 24-byte `SenseCoord`.
     ///
     /// Returns [`ErrorCode::InvalidHyperparameter`] if `coord` is non-finite or outside `[0.0, 1.0)`.
-    pub fn new(category: u16, subcategory: u16, coord: f32, bitmask: u64) -> Result<Self> {
+    pub fn new(category: u32, subcategory: u32, coord: f32, bitmask: u64) -> Result<Self> {
         if !coord.is_finite() || !(0.0..1.0).contains(&coord) {
             return Err(AxonError::new(ErrorCode::InvalidHyperparameter));
         }
@@ -124,7 +124,7 @@ mod tests {
 
     #[test]
     fn sense_coord_is_exactly_sixteen_bytes() {
-        assert_eq!(std::mem::size_of::<SenseCoord>(), 16);
+        assert_eq!(std::mem::size_of::<SenseCoord>(), 24);
     }
 
     #[test]

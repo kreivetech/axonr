@@ -424,7 +424,7 @@ fn new_emergent_category(
     lexicon: &mut Lexicon,
     key: &str,
     term_mask: u64,
-) -> Result<(u16, u16, u64, f32)> {
+) -> Result<(u32, u32, u64, f32)> {
     let cat_name = format!("c_{}", lexicon.categories().len());
     let cat_id = lexicon.get_or_create_category(&cat_name)?;
     let sub_name = format!("s_{}", lexicon.subcategories().len());
@@ -475,14 +475,14 @@ fn bitmask_jaccard(a: u64, b: u64) -> f32 {
     }
 }
 
-fn find_closest_subcategory(lexicon: &Lexicon, mask: u64) -> Option<(u16, u16, u64, f32)> {
+fn find_closest_subcategory(lexicon: &Lexicon, mask: u64) -> Option<(u32, u32, u64, f32)> {
     let subs = lexicon.subcategories();
     if subs.is_empty() {
         return None;
     }
 
     if subs.len() <= 256 || mask == 0 {
-        let mut best: Option<(u16, u16, u64, f32)> = None;
+        let mut best: Option<(u32, u32, u64, f32)> = None;
         for sub in subs {
             let j = bitmask_jaccard(mask, sub.bitmask);
             let replace = match best {
@@ -503,7 +503,7 @@ fn find_closest_subcategory(lexicon: &Lexicon, mask: u64) -> Option<(u16, u16, u
     for (b, bucket) in buckets.iter().enumerate() {
         if ((mask >> b) & 1) == 1 {
             for &sub_id in bucket {
-                let slot = &mut votes[usize::from(sub_id)];
+                let slot = &mut votes[sub_id as usize];
                 *slot = slot.saturating_add(1);
                 if *slot > max_votes {
                     max_votes = *slot;
@@ -513,7 +513,7 @@ fn find_closest_subcategory(lexicon: &Lexicon, mask: u64) -> Option<(u16, u16, u
     }
 
     let min_votes = max_votes.saturating_sub(6).max(1);
-    let mut best: Option<(u16, u16, u64, f32)> = None;
+    let mut best: Option<(u32, u32, u64, f32)> = None;
     for (idx, &v) in votes.iter().enumerate() {
         if v < min_votes {
             continue;
@@ -614,7 +614,7 @@ fn select_top_32_bits(votes: &[i32; 64], tie_seed: u64) -> u64 {
 fn anchor_coord_in_subcategory(
     lexicon: &Lexicon,
     lang: &str,
-    sub_id: u16,
+    sub_id: u32,
     key: &str,
 ) -> Option<f32> {
     let table = lexicon
