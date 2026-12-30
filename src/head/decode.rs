@@ -62,7 +62,7 @@ pub struct DecodedPrediction {
     /// Predicted structural leading-space flag (`true` prepends a single space).
     pub leading_space: bool,
     /// Winning subcategory identifier `s*`.
-    pub subcategory: u16,
+    pub subcategory: u32,
     /// Binarized 64-bit signature `b_hat`.
     pub bitmask: u64,
     /// Clipped fine coordinate `r_hat` in `[0.0, 1.0]`.
@@ -184,7 +184,7 @@ pub fn decode_prediction_with_options(
 
     // Maintain a small sorted top-M list of candidate subcategories by bipolar margin score
     let cap = options.candidate_subcategories;
-    let mut top_subs: Vec<(u16, u64, f32)> = Vec::with_capacity(cap + 1);
+    let mut top_subs: Vec<(u32, u64, f32)> = Vec::with_capacity(cap + 1);
     for sub in lexicon.subcategories() {
         let Some(table) = lexicon.decode_table(target_lang, sub.id) else {
             continue;
@@ -228,7 +228,7 @@ pub fn decode_prediction_with_options(
     let one_minus_lambda = 1.0 - lambda;
     let neighbor_radius = if recent_slice.is_empty() { 1usize } else { 2usize };
 
-    let mut best: Option<(f32, u16, u64, f32, String)> = None;
+    let mut best: Option<(f32, u32, u64, f32, String)> = None;
 
     for &(sub_id, sub_mask, margin_score) in &top_subs {
         let Some(table) = lexicon.decode_table(target_lang, sub_id) else {

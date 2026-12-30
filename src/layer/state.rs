@@ -13,7 +13,7 @@ use crate::tokenizer::SenseCoord;
 #[derive(Debug, Clone)]
 pub struct CategorySlot {
     /// Active category identifier `c_k`.
-    pub category: u16,
+    pub category: u32,
     /// 64-bit semantic bitmask `b_k` for `AND + POPCNT` affinity.
     pub bitmask: u64,
     /// Recency energy `E_k` in `[0.0, 1.0]` (`0.0` denotes an empty slot).
@@ -210,7 +210,7 @@ impl LayerState {
         ))
     }
 
-    fn find_category_slot(&self, category: u16) -> Option<usize> {
+    fn find_category_slot(&self, category: u32) -> Option<usize> {
         self.slots
             .iter()
             .position(|slot| slot.is_active() && slot.category == category)

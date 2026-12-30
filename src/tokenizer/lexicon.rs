@@ -14,7 +14,7 @@ use crate::tokenizer::sense::{SenseCandidate, SenseCoord};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CategoryMeta {
     /// Category identifier `c`.
-    pub id: u16,
+    pub id: u32,
     /// Human-readable canonical English label.
     pub name: String,
 }
@@ -23,9 +23,9 @@ pub struct CategoryMeta {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubcategoryMeta {
     /// Subcategory identifier `s`.
-    pub id: u16,
+    pub id: u32,
     /// Parent macro category `c`.
-    pub category: u16,
+    pub category: u32,
     /// Human-readable canonical label.
     pub name: String,
     /// 64-bit semantic trait signature `b_s`.
@@ -39,14 +39,14 @@ pub struct SubcategoryMeta {
 #[derive(Debug, Clone)]
 pub struct Lexicon {
     categories: Vec<CategoryMeta>,
-    category_by_name: HashMap<String, u16>,
+    category_by_name: HashMap<String, u32>,
     subcategories: Vec<SubcategoryMeta>,
-    subcategory_by_key: HashMap<(u16, String), u16>,
-    subcategory_bit_index: [Vec<u16>; 64],
+    subcategory_by_key: HashMap<(u32, String), u32>,
+    subcategory_bit_index: [Vec<u32>; 64],
     entries_by_lang: HashMap<String, HashMap<String, Vec<SenseCandidate>>>,
     deletions_by_lang: HashMap<String, HashMap<String, Vec<String>>>,
-    decode_by_lang: HashMap<String, HashMap<u16, Vec<(f32, String)>>>,
-    anchor_en_by_sense: HashMap<(String, u16), String>,
+    decode_by_lang: HashMap<String, HashMap<u32, Vec<(f32, String)>>>,
+    anchor_en_by_sense: HashMap<(String, u32), String>,
 }
 
 impl Default for Lexicon {
@@ -189,7 +189,7 @@ impl Lexicon {
     }
 
     /// Returns the 64-bit inverted index mapping bit position `b` to subcategory IDs.
-    pub(crate) fn subcategory_bit_buckets(&self) -> &[Vec<u16>; 64] {
+    pub(crate) fn subcategory_bit_buckets(&self) -> &[Vec<u32>; 64] {
         &self.subcategory_bit_index
     }
 
@@ -199,13 +199,13 @@ impl Lexicon {
     }
 
     /// Returns the name of macro category `id`, if present.
-    pub fn category_name(&self, id: u16) -> Option<&str> {
-        self.categories.get(usize::from(id)).map(|c| c.name.as_str())
+    pub fn category_name(&self, id: u32) -> Option<&str> {
+        self.categories.get(id as usize).map(|c| c.name.as_str())
     }
 
     /// Returns metadata for subcategory `id`, if present.
-    pub fn subcategory_meta(&self, id: u16) -> Option<&SubcategoryMeta> {
-        self.subcategories.get(usize::from(id))
+    pub fn subcategory_meta(&self, id: u32) -> Option<&SubcategoryMeta> {
+        self.subcategories.get(id as usize)
     }
 
     /// Returns a sorted list of all language codes registered in the lexicon.
@@ -216,13 +216,13 @@ impl Lexicon {
     }
 
     /// Looks up or dynamically creates a macro category in `C`.
-    pub fn get_or_create_category(&mut self, name: &str) -> Result<u16> {
+    pub fn get_or_create_category(&mut self, name: &str) -> Result<u32> {
         let key = name.to_lowercase();
         if let Some(&id) = self.category_by_name.get(&key) {
             return Ok(id);
         }
 
-        let id = u16::try_from(self.categories.len())
+        let id = u32::try_from(self.categories.len())
             .map_err(|_| AxonError::new(ErrorCode::SubcategoryCapacityExceeded))?;
         self.categories.push(CategoryMeta {
             id,
@@ -235,11 +235,11 @@ impl Lexicon {
     /// Looks up or dynamically creates a subcategory in `S` under parent category `category`.
     pub fn get_or_create_subcategory(
         &mut self,
-        category: u16,
+        category: u32,
         name: &str,
         bitmask: u64,
-    ) -> Result<u16> {
-        if usize::from(category) >= self.categories.len() {
+    ) -> Result<u32> {
+        if (category as usize) >= self.categories.len() {
             return Err(AxonError::new(ErrorCode::ModulationIndexOutOfBounds));
         }
 
@@ -248,7 +248,7 @@ impl Lexicon {
             return Ok(id);
         }
 
-        let id = u16::try_from(self.subcategories.len())
+        let id = u32::try_from(self.subcategories.len())
             .map_err(|_| AxonError::new(ErrorCode::SubcategoryCapacityExceeded))?;
         self.subcategories.push(SubcategoryMeta {
             id,
@@ -279,7 +279,7 @@ impl Lexicon {
         if term.is_empty() {
             return Err(AxonError::new(ErrorCode::EmptyInput));
         }
-        if usize::from(candidate.coord.subcategory) >= self.subcategories.len() {
+        if (candidate.coord.subcategory as usize) >= self.subcategories.len() {
             return Err(AxonError::new(ErrorCode::ModulationIndexOutOfBounds));
         }
 
@@ -357,7 +357,7 @@ impl Lexicon {
     }
 
     /// Returns the canonical English anchor term mapped by `pi_{l -> en}(term, subcategory)`.
-    pub fn translate_to_en(&self, term: &str, subcategory: u16) -> Option<&str> {
+    pub fn translate_to_en(&self, term: &str, subcategory: u32) -> Option<&str> {
         self.anchor_en_by_sense
             .get(&(normalize_key(term), subcategory))
             .map(String::as_str)
@@ -365,7 +365,7 @@ impl Lexicon {
 
     /// Returns the sorted `(r, term)` table for a subcategory in language `lang`
     /// (used by Phase 4 binary-search decoding).
-    pub fn decode_table(&self, lang: &str, subcategory: u16) -> Option<&[(f32, String)]> {
+    pub fn decode_table(&self, lang: &str, subcategory: u32) -> Option<&[(f32, String)]> {
         let lang_key = lang.to_lowercase();
         self.decode_by_lang
             .get(&lang_key)

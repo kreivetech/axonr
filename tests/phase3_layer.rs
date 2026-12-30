@@ -10,7 +10,7 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
-fn make_token(cat: u16, sub: u16, r: f32, mask: u64) -> ResolvedToken {
+fn make_token(cat: u32, sub: u32, r: f32, mask: u64) -> ResolvedToken {
     ResolvedToken {
         coord: SenseCoord::new(cat, sub, r, mask).expect("valid coord"),
         confidence: 1.0,

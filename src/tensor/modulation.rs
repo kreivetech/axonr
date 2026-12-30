@@ -26,8 +26,8 @@ use crate::tokenizer::SenseCoord;
 #[derive(Debug, Clone)]
 pub struct ModulationGrads {
     dim: usize,
-    d_gamma: HashMap<u16, Vec<f32>>,
-    d_beta: HashMap<u16, Vec<f32>>,
+    d_gamma: HashMap<u32, Vec<f32>>,
+    d_beta: HashMap<u32, Vec<f32>>,
 }
 
 impl ModulationGrads {
@@ -50,12 +50,12 @@ impl ModulationGrads {
     }
 
     /// Returns active category gradients keyed by category id `c`.
-    pub fn d_gamma(&self) -> &HashMap<u16, Vec<f32>> {
+    pub fn d_gamma(&self) -> &HashMap<u32, Vec<f32>> {
         &self.d_gamma
     }
 
     /// Returns active subcategory gradients keyed by subcategory id `s`.
-    pub fn d_beta(&self) -> &HashMap<u16, Vec<f32>> {
+    pub fn d_beta(&self) -> &HashMap<u32, Vec<f32>> {
         &self.d_beta
     }
 
@@ -226,14 +226,14 @@ impl AffineModulation {
 
     /// Dynamically grows `gamma` (filled with `1.0`) and `beta` (filled with `0.0`)
     /// so `category` and `subcategory` are always in bounds.
-    pub fn ensure_capacity(&mut self, category: u16, subcategory: u16) {
-        let req_cats = usize::from(category) + 1;
+    pub fn ensure_capacity(&mut self, category: u32, subcategory: u32) {
+        let req_cats = (category as usize) + 1;
         if req_cats > self.num_categories {
             self.gamma.resize(req_cats * self.dim, 1.0f32);
             self.num_categories = req_cats;
         }
 
-        let req_subs = usize::from(subcategory) + 1;
+        let req_subs = (subcategory as usize) + 1;
         if req_subs > self.num_subcategories {
             self.beta.resize(req_subs * self.dim, 0.0f32);
             self.num_subcategories = req_subs;
@@ -241,8 +241,8 @@ impl AffineModulation {
     }
 
     /// Returns a read-only slice for `gamma[category]`.
-    pub fn gamma_row(&self, category: u16) -> Result<&[f32]> {
-        let idx = usize::from(category);
+    pub fn gamma_row(&self, category: u32) -> Result<&[f32]> {
+        let idx = category as usize;
         if idx >= self.num_categories {
             return Err(AxonError::new(ErrorCode::ModulationIndexOutOfBounds));
         }
@@ -251,8 +251,8 @@ impl AffineModulation {
     }
 
     /// Returns a mutable slice for `gamma[category]` (for Phase 5 active-only updates).
-    pub fn gamma_row_mut(&mut self, category: u16) -> Result<&mut [f32]> {
-        let idx = usize::from(category);
+    pub fn gamma_row_mut(&mut self, category: u32) -> Result<&mut [f32]> {
+        let idx = category as usize;
         if idx >= self.num_categories {
             return Err(AxonError::new(ErrorCode::ModulationIndexOutOfBounds));
         }
@@ -261,8 +261,8 @@ impl AffineModulation {
     }
 
     /// Returns a read-only slice for `beta[subcategory]`.
-    pub fn beta_row(&self, subcategory: u16) -> Result<&[f32]> {
-        let idx = usize::from(subcategory);
+    pub fn beta_row(&self, subcategory: u32) -> Result<&[f32]> {
+        let idx = subcategory as usize;
         if idx >= self.num_subcategories {
             return Err(AxonError::new(ErrorCode::ModulationIndexOutOfBounds));
         }
@@ -271,8 +271,8 @@ impl AffineModulation {
     }
 
     /// Returns a mutable slice for `beta[subcategory]` (for Phase 5 active-only updates).
-    pub fn beta_row_mut(&mut self, subcategory: u16) -> Result<&mut [f32]> {
-        let idx = usize::from(subcategory);
+    pub fn beta_row_mut(&mut self, subcategory: u32) -> Result<&mut [f32]> {
+        let idx = subcategory as usize;
         if idx >= self.num_subcategories {
             return Err(AxonError::new(ErrorCode::ModulationIndexOutOfBounds));
         }
