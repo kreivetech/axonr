@@ -241,8 +241,6 @@ fn main() {
         rank,
         k_max,
         num_layers,
-        lambda: 0.55,
-        huber_delta: 0.25,
         ..ModelConfig::default()
     };
 
