@@ -7,6 +7,7 @@ pub mod io;
 pub mod lexicon;
 pub mod proximity;
 pub mod sense;
+pub mod stream;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -26,6 +27,7 @@ pub use disambiguate::{
     CausalContextTracker, assign_causal_context, assign_causal_context_with_decay,
 };
 pub use sense::{ResolvedToken, SenseCandidate, SenseCoord, proximity};
+pub use stream::{ChunkPrefetcher, warm_lexicon_from_path};
 
 /// Default normalized orthographic similarity acceptance threshold (`tau`).
 pub const DEFAULT_SIMILARITY_THRESHOLD: f32 = 0.75;
