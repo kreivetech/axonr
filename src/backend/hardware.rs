@@ -75,7 +75,10 @@ impl HardwareDetector {
         let cpu_cores = thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(2);
-        let recommended_threads = compute_safe_thread_cap(cpu_cores, ram_total_mb);
+        let user_threads = std::env::var("AXONR_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        let recommended_threads = resolve_thread_count(cpu_cores, user_threads);
 
         HardwareInfo {
             gpu,
@@ -140,14 +143,16 @@ impl HardwareDetector {
     }
 }
 
-fn compute_safe_thread_cap(cpu_cores: usize, ram_total_mb: u64) -> usize {
-    if cpu_cores <= 2 {
-        return 1;
+/// Resolves the worker thread count from `available_threads` and an optional user override.
+///
+/// Defaults to `available_threads - 1` (clamped to at least `1`). When `user_threads` is
+/// provided, uses the requested value clamped to `[1, available_threads.max(1)]`.
+pub fn resolve_thread_count(available_threads: usize, user_threads: Option<usize>) -> usize {
+    let available = available_threads.max(1);
+    match user_threads {
+        Some(n) => n.clamp(1, available),
+        None => available.saturating_sub(1).max(1),
     }
-    if ram_total_mb < 6000 {
-        return (cpu_cores / 2).max(1);
-    }
-    cpu_cores.saturating_sub(1).max(1)
 }
 
 fn detect_nvidia_gpu() -> Option<GpuInfo> {
@@ -346,5 +351,16 @@ mod tests {
         assert!(info.ram_total_mb >= 512);
         assert!(info.recommended_threads >= 1);
         assert!(info.recommended_threads <= info.cpu_cores);
+    }
+
+    #[test]
+    fn resolve_thread_count_defaults_to_available_minus_one_and_honors_override() {
+        assert_eq!(resolve_thread_count(1, None), 1);
+        assert_eq!(resolve_thread_count(2, None), 1);
+        assert_eq!(resolve_thread_count(8, None), 7);
+        assert_eq!(resolve_thread_count(8, Some(4)), 4);
+        assert_eq!(resolve_thread_count(2, Some(2)), 2);
+        assert_eq!(resolve_thread_count(4, Some(0)), 1);
+        assert_eq!(resolve_thread_count(4, Some(99)), 4);
     }
 }

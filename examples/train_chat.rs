@@ -21,7 +21,9 @@ use std::time::Instant;
 
 use axonr::backend::HardwareDetector;
 use axonr::head::{decode_prediction, hybrid_loss_with_space};
-use axonr::tokenizer::{HybridTokenizer, Lexicon, ResolvedToken};
+use axonr::tokenizer::{
+    ChunkPrefetcher, HybridTokenizer, Lexicon, ResolvedToken, warm_lexicon_from_path,
+};
 use axonr::train::{AxonModel, Trainer, algebraic_lr};
 use axonr::{ModelConfig, TrainConfig};
 
@@ -292,8 +294,13 @@ fn main() {
     let (stage_a_seqs, stage_a_tokens) = tokenize_corpus(&mut tok, &stage_a_lines);
     let (eval_a_seqs, eval_a_tokens) = tokenize_corpus(&mut tok, &eval_a_lines);
     let (eval_b_seqs, eval_b_tokens) = tokenize_corpus(&mut tok, &eval_b_lines);
+    let (_, stage_b_warm_tokens) = if stage_b_path.exists() {
+        warm_lexicon_from_path(&mut tok, &stage_b_path, "en").expect("warm stage_b lexicon")
+    } else {
+        (0, 0)
+    };
     let tok_secs = t_tok.elapsed().as_secs_f64().max(1e-6);
-    let total_corpus_tokens = stage_a_tokens + eval_a_tokens + eval_b_tokens;
+    let total_corpus_tokens = stage_a_tokens + eval_a_tokens + eval_b_tokens + stage_b_warm_tokens;
 
     let min_pop = tok
         .lexicon()
@@ -595,33 +602,16 @@ fn main() {
     'stage_b: for epoch in 1..=epochs_b {
         let mut ep_loss = 0.0f32;
         let mut ep_batches = 0usize;
-        let file = File::open(&stage_b_path).expect("open stage_b_chat.txt");
-        let mut reader = BufReader::new(file);
-        let mut line_buf = String::new();
-        let mut eof = false;
+        let prefetcher = ChunkPrefetcher::spawn(
+            tok.clone(),
+            stage_b_path.clone(),
+            "en".to_string(),
+            stream_chunk_lines,
+            2,
+        )
+        .expect("spawn stage_b prefetcher");
 
-        while !eof {
-            let mut raw_chunk = Vec::with_capacity(stream_chunk_lines);
-            for _ in 0..stream_chunk_lines {
-                line_buf.clear();
-                let n = reader.read_line(&mut line_buf).expect("read chat line");
-                if n == 0 {
-                    eof = true;
-                    break;
-                }
-                let trimmed = line_buf.trim();
-                if !trimmed.is_empty() {
-                    raw_chunk.push(trimmed.to_string());
-                }
-            }
-            if raw_chunk.is_empty() {
-                continue;
-            }
-
-            let (chunk_seqs, _) = tokenize_corpus(&mut tok, &raw_chunk);
-            if chunk_seqs.is_empty() {
-                continue;
-            }
+        for chunk_seqs in prefetcher {
             let mut order_chunk: Vec<usize> = (0..chunk_seqs.len()).collect();
             shuffle_indices(&mut order_chunk, 20_000 + (epoch as u64) * 1009 + ep_batches as u64);
 
