@@ -8,6 +8,7 @@ pub mod lexicon;
 pub mod proximity;
 pub mod sense;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -54,7 +55,8 @@ pub struct HybridTokenizer {
     window: usize,
     similarity_threshold: f32,
     ascii_fast_cache: [Option<ResolvedToken>; 128],
-    resolve_cache: HashMap<(String, String), Vec<SenseCandidate>>,
+    resolve_cache: HashMap<String, HashMap<String, Vec<SenseCandidate>>>,
+    resolve_cache_entries: usize,
     max_resolve_cache_entries: usize,
     special_tokens: Vec<String>,
 }
@@ -76,6 +78,7 @@ impl HybridTokenizer {
             similarity_threshold,
             ascii_fast_cache,
             resolve_cache: HashMap::new(),
+            resolve_cache_entries: 0,
             max_resolve_cache_entries: dynamic_cache_entry_budget(160),
             special_tokens: Vec::new(),
         })
@@ -100,8 +103,13 @@ impl HybridTokenizer {
             trimmed,
             self.similarity_threshold,
         )?;
-        self.resolve_cache
-            .insert(("en".to_string(), trimmed.to_lowercase()), candidates);
+        let lang_map = self.resolve_cache.entry("en".to_string()).or_default();
+        if lang_map
+            .insert(trimmed.to_lowercase(), candidates)
+            .is_none()
+        {
+            self.resolve_cache_entries += 1;
+        }
         Ok(())
     }
 
@@ -122,6 +130,7 @@ impl HybridTokenizer {
     pub fn refresh_caches(&mut self) {
         self.ascii_fast_cache = build_ascii_fast_cache(&self.lexicon);
         self.resolve_cache.clear();
+        self.resolve_cache_entries = 0;
     }
 
     /// Performs an `O(1)` array lookup for any single-sense ASCII symbol or whitespace token
@@ -137,7 +146,7 @@ impl HybridTokenizer {
 
     /// Returns the current number of cached resolved multi-character terms.
     pub fn resolve_cache_len(&self) -> usize {
-        self.resolve_cache.len()
+        self.resolve_cache_entries
     }
 
     /// Returns a read-only reference to the underlying dynamic [`Lexicon`].
@@ -160,8 +169,12 @@ impl HybridTokenizer {
     /// - Outer punctuation splits cleanly (`"lily."` -> `"lily"`, `"."`) while preserving
     ///   internal composites (`"userName"`, `"user_name"`, `"don't"`, `"90-60=30"`).
     pub fn tokenize(&mut self, lang: &str, text: &str) -> Result<Vec<ResolvedToken>> {
-        let lang_norm = lang.to_lowercase();
-        let pieces = segment_text_inner(text, Some((&self.lexicon, &lang_norm)), &self.special_tokens);
+        let lang_norm: Cow<'_, str> = lowercase_cow(lang);
+        let pieces = segment_text_inner(
+            text,
+            Some((&self.lexicon, lang_norm.as_ref())),
+            &self.special_tokens,
+        );
         if pieces.is_empty() {
             return Err(AxonError::new(ErrorCode::EmptyInput));
         }
@@ -187,23 +200,38 @@ impl HybridTokenizer {
                 continue;
             }
 
-            let key = piece.text.to_lowercase();
-            let candidates =
-                if let Some(cached) = self.resolve_cache.get(&(lang_norm.clone(), key.clone())) {
-                    cached.clone()
-                } else {
-                    let resolved = resolve_term_candidates(
-                        &mut self.lexicon,
-                        &lang_norm,
-                        piece.text,
-                        self.similarity_threshold,
-                    )?;
-                    if self.resolve_cache.len() < self.max_resolve_cache_entries {
+            let key = lowercase_cow(piece.text);
+            let candidates = if let Some(cached) = self
+                .resolve_cache
+                .get(lang_norm.as_ref())
+                .and_then(|m| m.get(key.as_ref()))
+            {
+                cached.clone()
+            } else {
+                let resolved = proximity::resolve_term_candidates_with_key(
+                    &mut self.lexicon,
+                    lang_norm.as_ref(),
+                    piece.text,
+                    key.as_ref(),
+                    self.similarity_threshold,
+                )?;
+                if self.resolve_cache_entries < self.max_resolve_cache_entries {
+                    let lang_map = if let Some(m) = self.resolve_cache.get_mut(lang_norm.as_ref()) {
+                        m
+                    } else {
                         self.resolve_cache
-                            .insert((lang_norm.clone(), key), resolved.clone());
+                            .entry(lang_norm.as_ref().to_string())
+                            .or_default()
+                    };
+                    if lang_map
+                        .insert(key.into_owned(), resolved.clone())
+                        .is_none()
+                    {
+                        self.resolve_cache_entries += 1;
                     }
-                    resolved
-                };
+                }
+                resolved
+            };
 
             let idx = non_ws_candidates.len();
             non_ws_candidates.push(candidates);
@@ -234,6 +262,15 @@ impl HybridTokenizer {
 
         assign_causal_context_with_decay(&mut output, self.lambda, self.context_decay);
         Ok(output)
+    }
+}
+
+#[inline]
+fn lowercase_cow(s: &str) -> Cow<'_, str> {
+    if s.is_ascii() && !s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(s.to_lowercase())
     }
 }
 
