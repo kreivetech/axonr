@@ -66,6 +66,8 @@ export AXONR_OUT_DIR="$OUT_DIR"
 export AXONR_CHEB="${AXONR_CHEB:-64}"
 export AXONR_RANK="${AXONR_RANK:-32}"
 export AXONR_LAYERS="${AXONR_LAYERS:-12}"
+export AXONR_BATCH_SIZE="${AXONR_BATCH_SIZE:-32}"
+export AXONR_STREAM_CHUNK="${AXONR_STREAM_CHUNK:-2048}"
 export AXONR_EVAL_EVERY="${AXONR_EVAL_EVERY:-100}"
 export AXONR_PATIENCE="${AXONR_PATIENCE:-50}"
 export AXONR_LR="${AXONR_LR:-0.006}"
@@ -76,5 +78,5 @@ if [ -z "${AXONR_RESUME_DIR:-}" ] && [ -d "$OUT_DIR/checkpoint_latest" ]; then
     echo "Resuming from $AXONR_RESUME_DIR"
 fi
 
-echo "Output dir: $AXONR_OUT_DIR | cheb=$AXONR_CHEB (d=$((64 + AXONR_CHEB))) | rank=$AXONR_RANK | layers=$AXONR_LAYERS | eval_every=$AXONR_EVAL_EVERY | patience=$AXONR_PATIENCE | lr=$AXONR_LR"
+echo "Output dir: $AXONR_OUT_DIR | cheb=$AXONR_CHEB (d=$((64 + AXONR_CHEB))) | rank=$AXONR_RANK | layers=$AXONR_LAYERS | batch=$AXONR_BATCH_SIZE | chunk=$AXONR_STREAM_CHUNK | eval_every=$AXONR_EVAL_EVERY | patience=$AXONR_PATIENCE | lr=$AXONR_LR"
 exec "$REPO_DIR/target/release/examples/train_chat"
