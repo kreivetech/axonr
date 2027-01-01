@@ -123,6 +123,43 @@ impl Drop for ChunkPrefetcher {
     }
 }
 
+/// Orders sequence indices into length-homogeneous batches of `batch_size` (minimizing
+/// max-length tail imbalance within each batch) and deterministically shuffles the
+/// order of batches using `seed`.
+pub fn length_bucketed_indices(
+    seqs: &[Vec<ResolvedToken>],
+    batch_size: usize,
+    seed: u64,
+) -> Vec<usize> {
+    if seqs.is_empty() {
+        return Vec::new();
+    }
+    let bsize = batch_size.max(1);
+    let mut sorted: Vec<usize> = (0..seqs.len()).collect();
+    sorted.sort_by_key(|&i| seqs[i].len());
+
+    let num_batches = sorted.len().div_ceil(bsize);
+    let mut batch_order: Vec<usize> = (0..num_batches).collect();
+    let mut state = seed;
+    for i in (1..batch_order.len()).rev() {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let j = (z as usize) % (i + 1);
+        batch_order.swap(i, j);
+    }
+
+    let mut out = Vec::with_capacity(sorted.len());
+    for b in batch_order {
+        let start = b * bsize;
+        let end = (start + bsize).min(sorted.len());
+        out.extend_from_slice(&sorted[start..end]);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,5 +193,40 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn length_bucketed_indices_groups_similar_lengths_and_covers_all_sequences() {
+        let cfg = ModelConfig::default();
+        let mut tok = HybridTokenizer::with_defaults(&cfg).expect("tokenizer");
+        let lines = [
+            "a b c d e f g h i j k l m n o p",
+            "one two",
+            "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu",
+            "short text",
+            "tiny",
+            "medium length sentence with seven words",
+            "another medium sentence with seven words",
+            "x y",
+        ];
+        let seqs: Vec<Vec<ResolvedToken>> = lines
+            .iter()
+            .map(|l| tok.tokenize("en", l).expect("tok"))
+            .collect();
+
+        let order = length_bucketed_indices(&seqs, 2, 12345);
+        assert_eq!(order.len(), seqs.len());
+        assert_eq!(order, length_bucketed_indices(&seqs, 2, 12345));
+
+        let mut seen = order.clone();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..seqs.len()).collect::<Vec<_>>());
+
+        // Longest sequence and shortest sequence should never share a 2-sequence bucket
+        let shortest_idx = (0..seqs.len()).min_by_key(|&i| seqs[i].len()).expect("min");
+        let longest_idx = (0..seqs.len()).max_by_key(|&i| seqs[i].len()).expect("max");
+        for batch in order.chunks(2) {
+            assert!(!(batch.contains(&shortest_idx) && batch.contains(&longest_idx)));
+        }
     }
 }

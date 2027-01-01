@@ -182,19 +182,20 @@ pub fn decode_prediction_with_options(
         total_w += w;
     }
 
-    // Maintain a small sorted top-M list of candidate subcategories by bipolar margin score
+    let Some(by_sub) = lexicon.decode_tables_for_lang(target_lang) else {
+        return Err(AxonError::new(ErrorCode::DecodeFailed));
+    };
+
+    // Maintain a small sorted top-M list of candidate subcategories by bipolar margin score,
+    // probing `by_sub` only when a subcategory's margin score qualifies for top-M.
     let cap = options.candidate_subcategories;
     let mut top_subs: Vec<(u32, u64, f32)> = Vec::with_capacity(cap + 1);
     for sub in lexicon.subcategories() {
-        let Some(table) = lexicon.decode_table(target_lang, sub.id) else {
-            continue;
-        };
-        if table.is_empty() {
-            continue;
-        }
-
         let m_score = bipolar_margin_score(&clamped, total_w, sub.bitmask);
         if top_subs.len() < cap {
+            if !by_sub.get(&sub.id).is_some_and(|t| !t.is_empty()) {
+                continue;
+            }
             top_subs.push((sub.id, sub.bitmask, m_score));
             if top_subs.len() == cap {
                 top_subs.sort_unstable_by(|a, b| b.2.total_cmp(&a.2));
@@ -202,6 +203,9 @@ pub fn decode_prediction_with_options(
         } else if let Some(worst) = top_subs.last()
             && m_score > worst.2
         {
+            if !by_sub.get(&sub.id).is_some_and(|t| !t.is_empty()) {
+                continue;
+            }
             top_subs.pop();
             let pos = top_subs.partition_point(|entry| entry.2 > m_score);
             top_subs.insert(pos, (sub.id, sub.bitmask, m_score));
@@ -231,7 +235,7 @@ pub fn decode_prediction_with_options(
     let mut best: Option<(f32, u32, u64, f32, String)> = None;
 
     for &(sub_id, sub_mask, margin_score) in &top_subs {
-        let Some(table) = lexicon.decode_table(target_lang, sub_id) else {
+        let Some(table) = by_sub.get(&sub_id) else {
             continue;
         };
         let pos = table.partition_point(|(r, _)| *r < r_hat);
