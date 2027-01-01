@@ -16,6 +16,42 @@ pub enum GpuKind {
     Integrated,
 }
 
+/// Calibrated runtime execution environment separating dedicated VRAM GPUs,
+/// cooperative CPU + integrated UMA GPUs, and pure host CPU systems.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExecutionEnvironment {
+    /// Dedicated GPU with independent VRAM (maximizes VRAM residency and avoids PCIe ping-pong).
+    DiscreteGpu,
+    /// Host CPU paired with an integrated GPU sharing system RAM (UMA): large parallel batches
+    /// dispatch to the iGPU while low-latency micro-steps run on multi-threaded host CPU.
+    CpuAndIgpu,
+    /// Multi-threaded host CPU execution with zero GPU overhead.
+    CpuOnly,
+}
+
+/// Minimum scalar multiply-add work (`count * rows * cols`) before dispatching an operation
+/// to an integrated GPU in [`ExecutionEnvironment::CpuAndIgpu`], avoiding `map_async` overhead
+/// on tiny vectors that complete faster in CPU L1/L2 cache on shared RAM.
+pub const IGPU_DISPATCH_MIN_OPS: usize = 32_768;
+
+/// Classifies the host [`ExecutionEnvironment`] from probed [`GpuInfo`].
+pub const fn classify_environment(gpu: &GpuInfo) -> ExecutionEnvironment {
+    if !gpu.detected || !gpu.use_gpu {
+        return ExecutionEnvironment::CpuOnly;
+    }
+    match gpu.kind {
+        Some(GpuKind::Discrete) => ExecutionEnvironment::DiscreteGpu,
+        Some(GpuKind::Integrated) => ExecutionEnvironment::CpuAndIgpu,
+        None => {
+            if gpu.is_integrated {
+                ExecutionEnvironment::CpuAndIgpu
+            } else {
+                ExecutionEnvironment::DiscreteGpu
+            }
+        }
+    }
+}
+
 /// Detected GPU/iGPU capabilities and estimated memory budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpuInfo {
@@ -35,9 +71,11 @@ pub struct GpuInfo {
     pub use_gpu: bool,
 }
 
-/// Complete host hardware profile for automatic CPU/iGPU calibration.
+/// Complete host hardware profile for automatic environment separation and calibration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HardwareInfo {
+    /// Selected execution environment (`DiscreteGpu`, `CpuAndIgpu`, or `CpuOnly`).
+    pub environment: ExecutionEnvironment,
     /// Detected GPU/iGPU details.
     pub gpu: GpuInfo,
     /// Available logical CPU cores.
@@ -79,8 +117,10 @@ impl HardwareDetector {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok());
         let recommended_threads = resolve_thread_count(cpu_cores, user_threads);
+        let environment = classify_environment(&gpu);
 
         HardwareInfo {
+            environment,
             gpu,
             cpu_cores,
             ram_total_mb,
@@ -362,5 +402,47 @@ mod tests {
         assert_eq!(resolve_thread_count(2, Some(2)), 2);
         assert_eq!(resolve_thread_count(4, Some(0)), 1);
         assert_eq!(resolve_thread_count(4, Some(99)), 4);
+    }
+
+    #[test]
+    fn classify_environment_separates_discrete_igpu_and_cpu_only() {
+        let discrete = GpuInfo {
+            detected: true,
+            name: Some("Tesla T4".to_string()),
+            kind: Some(GpuKind::Discrete),
+            is_integrated: false,
+            vram_total_mb: Some(15360),
+            vram_free_mb: Some(15000),
+            use_gpu: true,
+        };
+        assert_eq!(classify_environment(&discrete), ExecutionEnvironment::DiscreteGpu);
+
+        let igpu = GpuInfo {
+            detected: true,
+            name: Some("Intel Iris Xe".to_string()),
+            kind: Some(GpuKind::Integrated),
+            is_integrated: true,
+            vram_total_mb: Some(4096),
+            vram_free_mb: Some(2800),
+            use_gpu: true,
+        };
+        assert_eq!(classify_environment(&igpu), ExecutionEnvironment::CpuAndIgpu);
+
+        let low_ram_igpu = GpuInfo {
+            use_gpu: false,
+            ..igpu
+        };
+        assert_eq!(classify_environment(&low_ram_igpu), ExecutionEnvironment::CpuOnly);
+
+        let none = GpuInfo {
+            detected: false,
+            name: None,
+            kind: None,
+            is_integrated: false,
+            vram_total_mb: None,
+            vram_free_mb: None,
+            use_gpu: false,
+        };
+        assert_eq!(classify_environment(&none), ExecutionEnvironment::CpuOnly);
     }
 }

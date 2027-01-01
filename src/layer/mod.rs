@@ -4,6 +4,7 @@
 pub mod context;
 pub mod reversible;
 pub mod state;
+pub(crate) mod temporal_bridge;
 
 use crate::backend::{ComputeBackend, CpuBackend};
 use crate::config::ModelConfig;
@@ -229,13 +230,51 @@ impl LayerStack {
             .iter()
             .map(|_| Vec::with_capacity(self.layers.len()))
             .collect();
-        let mut states: Vec<LayerState> = (0..batch_size)
-            .map(|_| LayerState::new(self.half_dim, self.k_max, self.energy_decay))
-            .collect::<Result<Vec<_>>>()?;
+        let mut states: Vec<LayerState> = Vec::new();
+        let mut ctx_raw = vec![0.0f32; self.half_dim];
+        let mut ctx_hat = vec![0.0f32; self.half_dim];
 
         for layer in &self.layers {
-            for state in &mut states {
-                state.reset();
+            if let Some((y1_all_flat, mut layer_traces)) =
+                temporal_bridge::try_layer_temporal_forward(
+                    layer,
+                    &current,
+                    batch_tokens,
+                    self.k_max,
+                    self.lambda,
+                    self.energy_decay,
+                    total_tokens,
+                    backend,
+                )?
+            {
+                let (g_out_all, _, _) =
+                    layer.eval_g_batch_with_backend(&y1_all_flat, total_tokens, backend)?;
+                let mut offset = 0usize;
+                for s in 0..batch_size {
+                    for cur_t in &mut current[s] {
+                        let base = offset * self.half_dim;
+                        let x2 = &cur_t[self.half_dim..];
+                        let mut y_t = Vec::with_capacity(self.half_dim * 2);
+                        y_t.extend_from_slice(&y1_all_flat[base..base + self.half_dim]);
+                        for j in 0..self.half_dim {
+                            y_t.push(x2[j] + g_out_all[base + j]);
+                        }
+                        *cur_t = y_t;
+                        offset += 1;
+                    }
+                    per_seq_traces[s].push(std::mem::take(&mut layer_traces[s]));
+                }
+                continue;
+            }
+
+            if states.is_empty() {
+                states = (0..batch_size)
+                    .map(|_| LayerState::new(self.half_dim, self.k_max, self.energy_decay))
+                    .collect::<Result<Vec<_>>>()?;
+            } else {
+                for state in &mut states {
+                    state.reset();
+                }
             }
 
             let mut seq_y1s: Vec<Vec<Vec<f32>>> = current
@@ -271,7 +310,7 @@ impl LayerStack {
                         return Err(AxonError::new(ErrorCode::DimensionMismatch));
                     }
                     let (_, x2) = x_t.split_at(self.half_dim);
-                    let mut ctx_raw = vec![0.0f32; self.half_dim];
+                    ctx_raw.fill(0.0);
                     let (z_ctx, active_weights) = context::read_context_with_content(
                         &states[s],
                         &batch_tokens[s][t].coord,
@@ -281,7 +320,6 @@ impl LayerStack {
                     )?;
                     let mut ctx_i16 = vec![0i16; self.half_dim];
                     crate::tensor::quantize_slice_i16(&ctx_raw, &mut ctx_i16)?;
-                    let mut ctx_hat = vec![0.0f32; self.half_dim];
                     crate::tensor::dequantize_slice_i16(&ctx_i16, &mut ctx_hat)?;
 
                     active_indices.push(s);

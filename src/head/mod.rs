@@ -76,6 +76,21 @@ impl OutputHead {
         self.projection.forward_with_backend(y, backend)
     }
 
+    /// Computes `count` batched 66-D coordinate predictions over flattened `ys_flat`
+    /// (`count * dim`) dispatching through `backend`.
+    pub fn forward_batch_with_backend(
+        &self,
+        ys_flat: &[f32],
+        count: usize,
+        backend: &dyn ComputeBackend,
+    ) -> Result<Vec<HeadPrediction>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let (preds, _) = self.projection.forward_batch_with_cache(ys_flat, count, backend)?;
+        Ok(preds)
+    }
+
     /// Runs forward projection, computes hybrid Squared Hinge + Huber loss against `target`,
     /// accumulates parameter gradients into `grads`, and returns `(LossOutput, dy_t)` on CPU.
     pub fn loss_and_backward(

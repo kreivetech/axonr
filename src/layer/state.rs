@@ -25,13 +25,20 @@ pub struct CategorySlot {
 }
 
 impl CategorySlot {
-    fn empty(half_dim: usize) -> Self {
+    const fn empty() -> Self {
         Self {
             category: 0,
             bitmask: 0,
             energy: 0.0,
-            state: vec![0i16; half_dim],
-            err: vec![0.0f32; half_dim],
+            state: Vec::new(),
+            err: Vec::new(),
+        }
+    }
+
+    fn ensure_allocated(&mut self, half_dim: usize) {
+        if self.state.len() != half_dim {
+            self.state.resize(half_dim, 0);
+            self.err.resize(half_dim, 0.0);
         }
     }
 
@@ -81,6 +88,7 @@ pub struct StepTrace {
 pub struct LayerState {
     half_dim: usize,
     energy_decay: f32,
+    high_water: usize,
     global: Vec<i16>,
     global_err: Vec<f32>,
     slots: Vec<CategorySlot>,
@@ -93,27 +101,29 @@ impl LayerState {
             return Err(AxonError::new(ErrorCode::InvalidLayerState));
         }
 
-        let slots = (0..k_max).map(|_| CategorySlot::empty(half_dim)).collect();
+        let slots = (0..k_max).map(|_| CategorySlot::empty()).collect();
         Ok(Self {
             half_dim,
             energy_decay,
+            high_water: 0,
             global: vec![0i16; half_dim],
             global_err: vec![0.0f32; half_dim],
             slots,
         })
     }
 
-    /// Resets global memory and all slots to empty without reallocating memory.
+    /// Resets global memory and all touched slots to empty without reallocating memory.
     pub fn reset(&mut self) {
         self.global.fill(0);
         self.global_err.fill(0.0);
-        for slot in &mut self.slots {
+        for slot in &mut self.slots[..self.high_water] {
             slot.category = 0;
             slot.bitmask = 0;
             slot.energy = 0.0;
             slot.state.fill(0);
             slot.err.fill(0.0);
         }
+        self.high_water = 0;
     }
 
     /// Returns the half dimension `d_h`.
@@ -134,6 +144,12 @@ impl LayerState {
     /// Returns the fixed slice of `K_max` category slots.
     pub fn slots(&self) -> &[CategorySlot] {
         &self.slots
+    }
+
+    /// Returns the populated prefix `slots[..high_water]`; all slots beyond this prefix
+    /// are guaranteed empty (`energy == 0.0`).
+    pub fn populated_slots(&self) -> &[CategorySlot] {
+        &self.slots[..self.high_water]
     }
 
     /// Returns exact vector storage footprint in bytes (`(1 + K_max) * d_h * 2` bytes in `i16`).
@@ -160,7 +176,7 @@ impl LayerState {
 
         let prev_g = self.global.clone();
 
-        for slot in &mut self.slots {
+        for slot in &mut self.slots[..self.high_water] {
             if slot.is_active() {
                 slot.energy *= self.energy_decay;
             }
@@ -211,19 +227,31 @@ impl LayerState {
     }
 
     fn find_category_slot(&self, category: u32) -> Option<usize> {
-        self.slots
+        self.slots[..self.high_water]
             .iter()
             .position(|slot| slot.is_active() && slot.category == category)
     }
 
-    fn find_empty_slot(&self) -> Option<usize> {
-        self.slots.iter().position(|slot| !slot.is_active())
+    fn find_empty_slot(&mut self) -> Option<usize> {
+        if let Some(idx) = self.slots[..self.high_water]
+            .iter()
+            .position(|slot| !slot.is_active())
+        {
+            return Some(idx);
+        }
+        if self.high_water < self.slots.len() {
+            let idx = self.high_water;
+            self.high_water += 1;
+            return Some(idx);
+        }
+        None
     }
 
     fn find_lowest_energy_slot(&self) -> usize {
+        let bound = self.high_water.max(1).min(self.slots.len());
         let mut best_idx = 0usize;
         let mut min_energy = self.slots[0].energy;
-        for (idx, slot) in self.slots.iter().enumerate().skip(1) {
+        for (idx, slot) in self.slots[..bound].iter().enumerate().skip(1) {
             if slot.energy < min_energy {
                 min_energy = slot.energy;
                 best_idx = idx;
@@ -239,8 +267,10 @@ impl LayerState {
         z_t: &[f32],
         rho_c: &[f32],
     ) -> Result<()> {
+        let half_dim = self.half_dim;
         let slot = &mut self.slots[idx];
-        for j in 0..self.half_dim {
+        slot.ensure_allocated(half_dim);
+        for j in 0..half_dim {
             let m_prev = dequantize_i16(slot.state[j]);
             let rc = rho_c[j];
             let next = rc * m_prev + (1.0 - rc) * z_t[j] + slot.err[j];
@@ -254,7 +284,12 @@ impl LayerState {
     }
 
     fn write_fresh_slot(&mut self, idx: usize, sense: &SenseCoord, z_t: &[f32]) -> Result<()> {
+        let half_dim = self.half_dim;
+        if idx >= self.high_water {
+            self.high_water = idx + 1;
+        }
         let slot = &mut self.slots[idx];
+        slot.ensure_allocated(half_dim);
         slot.category = sense.category;
         slot.bitmask = sense.bitmask;
         slot.energy = 1.0;

@@ -18,10 +18,10 @@ Directory map for quick navigation across `axonr`.
   - `lib.rs`: Public API facade and module wiring.
   - `error.rs`: `ErrorCode`, `AxonError`, `Result<T>`, and centralized error sanitizer.
   - `config.rs`: `ModelConfig` and `TrainConfig` with strict validation.
-  - `backend/`: Compute backend trait (`mod.rs`), native CPU (`cpu.rs`), real `wgpu` GPU/iGPU (`gpu.rs`), WGSL compute shaders (`gpu_shaders.rs`), VRAM weight/gradient caches (`gpu_cache.rs`), and host hardware/UMA detector (`hardware.rs`).
-  - `tokenizer/`: Phase 1 hybrid proximity tokenizer (`sense.rs`, `lexicon.rs`, `io.rs`, `proximity.rs`, `disambiguate.rs`).
+  - `backend/`: Environment-separated compute backends (`mod.rs`), native multi-thread CPU (`cpu.rs`), portable `wgpu` GPU/iGPU (`gpu.rs`), `wgpu` scratch/readback dispatch helpers (`gpu_dispatch.rs`), single-dispatch dedicated-GPU temporal scan engine (`gpu_temporal.rs`, `gpu_temporal_shaders.rs`), 2D/1D WGSL shaders (`gpu_shaders.rs`), VRAM weight/gradient caches (`gpu_cache.rs`), and host hardware/environment profiler (`hardware.rs`).
+  - `tokenizer/`: Phase 1 hybrid proximity tokenizer (`sense.rs`, `lexicon.rs`, `io.rs`, `proximity.rs`, `disambiguate.rs`, and streaming warm-up/prefetcher `stream.rs`).
   - `tensor/`: Phase 2 initial tensor generation (`quant.rs`, `synthesis.rs`, `modulation.rs`).
-  - `layer/`: Phase 3 reversible sparse categorical layers (`state.rs`, `context.rs`, `reversible.rs`).
+  - `layer/`: Phase 3 reversible sparse categorical layers (`state.rs`, `context.rs`, `reversible.rs`, and VRAM temporal trace bridge `temporal_bridge.rs`).
   - `head/`: Phase 4 65-D output head, loss, and decode (`projection.rs`, `loss.rs`, `decode.rs`).
   - `train/`: Phase 5 reversible backward, linear scan, factored optimizer, and `.axon` checkpoint persistence (`backward.rs`, `optimizer.rs`, `checkpoint.rs`).
 - `examples/`: End-to-end training benchmark and bundle exporter (`train_hf.rs`).

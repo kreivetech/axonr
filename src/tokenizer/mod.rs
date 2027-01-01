@@ -27,7 +27,7 @@ pub use disambiguate::{
     CausalContextTracker, assign_causal_context, assign_causal_context_with_decay,
 };
 pub use sense::{ResolvedToken, SenseCandidate, SenseCoord, proximity};
-pub use stream::{ChunkPrefetcher, warm_lexicon_from_path};
+pub use stream::{ChunkPrefetcher, length_bucketed_indices, warm_lexicon_from_path};
 
 /// Default normalized orthographic similarity acceptance threshold (`tau`).
 pub const DEFAULT_SIMILARITY_THRESHOLD: f32 = 0.75;

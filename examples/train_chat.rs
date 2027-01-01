@@ -19,10 +19,11 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::time::Instant;
 
-use axonr::backend::HardwareDetector;
+use axonr::backend::{ComputeBackend, HardwareDetector};
 use axonr::head::{decode_prediction, hybrid_loss_with_space};
 use axonr::tokenizer::{
-    ChunkPrefetcher, HybridTokenizer, Lexicon, ResolvedToken, warm_lexicon_from_path,
+    ChunkPrefetcher, HybridTokenizer, Lexicon, ResolvedToken, length_bucketed_indices,
+    warm_lexicon_from_path,
 };
 use axonr::train::{AxonModel, Trainer, algebraic_lr};
 use axonr::{ModelConfig, TrainConfig};
@@ -117,8 +118,11 @@ fn evaluate_heldout(
     seqs: &[Vec<ResolvedToken>],
     lexicon: &Lexicon,
     max_seqs: usize,
+    batch_size: usize,
+    backend: &dyn ComputeBackend,
 ) -> EvalMetrics {
     let cfg = model.config().clone();
+    let dim = cfg.model_dim();
     let mut total_loss = 0.0f32;
     let mut total_bit = 0.0f32;
     let mut total_r = 0.0f32;
@@ -130,24 +134,53 @@ fn evaluate_heldout(
     let mut correct_term = 0u64;
     let mut count = 0u64;
 
-    for seq in seqs.iter().take(max_seqs) {
-        if seq.len() < 2 {
+    let valid: Vec<&[ResolvedToken]> = seqs
+        .iter()
+        .take(max_seqs)
+        .filter(|s| s.len() >= 2)
+        .map(Vec::as_slice)
+        .collect();
+
+    for batch in valid.chunks(batch_size.max(1)) {
+        let mut batch_xs = Vec::with_capacity(batch.len());
+        let mut batch_refs = Vec::with_capacity(batch.len());
+        for &seq in batch {
+            if let Ok(xs) = model.encoder_mut().encode_sequence(seq) {
+                batch_xs.push(xs);
+                batch_refs.push(seq);
+            }
+        }
+        if batch_xs.is_empty() {
             continue;
         }
-        let Ok(xs) = model.encoder().clone().encode_sequence(seq) else {
+        let Ok((batch_ys, _)) =
+            model
+                .stack()
+                .forward_batch_with_backend(&batch_xs, &batch_refs, backend)
+        else {
             continue;
         };
-        let Ok((ys, _)) = model.stack().forward_sequence(&xs, seq) else {
+
+        let pred_total: usize = batch_refs.iter().map(|s| s.len() - 1).sum();
+        let mut ys_flat = Vec::with_capacity(pred_total * dim);
+        let mut targets = Vec::with_capacity(pred_total);
+        for (&seq, ys) in batch_refs.iter().zip(batch_ys.iter()) {
+            for t in 0..(seq.len() - 1) {
+                ys_flat.extend_from_slice(&ys[t]);
+                targets.push(&seq[t + 1]);
+            }
+        }
+        let Ok(preds) = model
+            .head()
+            .forward_batch_with_backend(&ys_flat, pred_total, backend)
+        else {
             continue;
         };
-        for t in 0..(seq.len() - 1) {
-            let Ok(pred) = model.head().forward(&ys[t]) else {
-                continue;
-            };
-            let target_tok = &seq[t + 1];
+
+        for (pred, target_tok) in preds.iter().zip(targets.iter()) {
             let target = &target_tok.coord;
             let Ok(loss_out) = hybrid_loss_with_space(
-                &pred,
+                pred,
                 target,
                 target_tok.leading_space,
                 cfg.lambda,
@@ -175,7 +208,7 @@ fn evaluate_heldout(
 
             // Sample top-1 subcategory & exact term accuracy every 4th token for fast eval
             if count.is_multiple_of(4)
-                && let Ok(dec) = decode_prediction(&pred, lexicon, "en")
+                && let Ok(dec) = decode_prediction(pred, lexicon, "en")
                 && dec.subcategory == target.subcategory
             {
                 correct_subcat += 1;
@@ -248,8 +281,8 @@ fn main() {
 
     println!("=== axonr-chat-v2 Convergence Training (No Time Cap) ===");
     println!(
-        "Hardware: {} CPU cores | {} MB RAM | threads={} | batch_size={}",
-        hw.cpu_cores, hw.ram_total_mb, hw.recommended_threads, batch_size
+        "Hardware: env={:?} | {} CPU cores | {} MB RAM | threads={} | batch_size={}",
+        hw.environment, hw.cpu_cores, hw.ram_total_mb, hw.recommended_threads, batch_size
     );
     println!(
         "ModelConfig: L={}, d={}, half_dim={}, r={}, K_max={}, lambda={}, huber_delta={}",
@@ -396,10 +429,11 @@ fn main() {
                                    model: &mut AxonModel,
                                    tok: &mut HybridTokenizer,
                                    eval_csv: &mut BufWriter<File>,
-                                   best_loss: &mut f32|
+                                   best_loss: &mut f32,
+                                   backend: &dyn ComputeBackend|
      -> (EvalMetrics, EvalMetrics, bool) {
-        let ev_s = evaluate_heldout(model, &eval_a_seqs, tok.lexicon(), 60);
-        let ev_c = evaluate_heldout(model, &eval_b_seqs, tok.lexicon(), 60);
+        let ev_s = evaluate_heldout(model, &eval_a_seqs, tok.lexicon(), 60, batch_size, backend);
+        let ev_c = evaluate_heldout(model, &eval_b_seqs, tok.lexicon(), 60, batch_size, backend);
         let combined = if stage == "stage_a" {
             ev_s.mean_loss
         } else {
@@ -480,6 +514,7 @@ fn main() {
         &mut tok,
         &mut eval_csv,
         &mut best_eval_loss,
+        trainer.backend(),
     );
 
     // Stage A: Optional pre-training corpus (skipped when stage_a_stories.txt is absent)
@@ -550,6 +585,7 @@ fn main() {
                     &mut tok,
                     &mut eval_csv,
                     &mut best_eval_loss,
+                    trainer.backend(),
                 );
                 if improved {
                     no_improve_a = 0;
@@ -579,6 +615,7 @@ fn main() {
             &mut tok,
             &mut eval_csv,
             &mut best_eval_loss,
+            trainer.backend(),
         );
         if improved {
             no_improve_a = 0;
@@ -612,8 +649,11 @@ fn main() {
         .expect("spawn stage_b prefetcher");
 
         for chunk_seqs in prefetcher {
-            let mut order_chunk: Vec<usize> = (0..chunk_seqs.len()).collect();
-            shuffle_indices(&mut order_chunk, 20_000 + (epoch as u64) * 1009 + ep_batches as u64);
+            let order_chunk = length_bucketed_indices(
+                &chunk_seqs,
+                batch_size,
+                20_000 + (epoch as u64) * 1009 + ep_batches as u64,
+            );
 
             for batch_idx in order_chunk.chunks(batch_size) {
                 let step_idx = trainer.optimizer().step_count();
@@ -674,6 +714,7 @@ fn main() {
                         &mut tok,
                         &mut eval_csv,
                         &mut best_stage_b_loss,
+                        trainer.backend(),
                     );
                     if improved {
                         no_improve_b = 0;
@@ -704,6 +745,7 @@ fn main() {
             &mut tok,
             &mut eval_csv,
             &mut best_stage_b_loss,
+            trainer.backend(),
         );
         if improved {
             no_improve_b = 0;

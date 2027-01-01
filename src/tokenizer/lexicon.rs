@@ -348,11 +348,11 @@ impl Lexicon {
 
     /// Performs an exact lookup in `D_lang` (normalized lowercase).
     pub fn lookup_exact(&self, lang: &str, term: &str) -> Option<&[SenseCandidate]> {
-        let lang_key = lang.to_lowercase();
-        let term_key = normalize_key(term);
+        let lang_key = as_lower_cow(lang);
+        let term_key = as_lower_cow(term);
         self.entries_by_lang
-            .get(&lang_key)
-            .and_then(|map| map.get(&term_key))
+            .get(lang_key.as_ref())
+            .and_then(|map| map.get(term_key.as_ref()))
             .map(Vec::as_slice)
     }
 
@@ -366,23 +366,42 @@ impl Lexicon {
     /// Returns the sorted `(r, term)` table for a subcategory in language `lang`
     /// (used by Phase 4 binary-search decoding).
     pub fn decode_table(&self, lang: &str, subcategory: u32) -> Option<&[(f32, String)]> {
-        let lang_key = lang.to_lowercase();
+        let lang_key = as_lower_cow(lang);
         self.decode_by_lang
-            .get(&lang_key)
+            .get(lang_key.as_ref())
             .and_then(|by_sub| by_sub.get(&subcategory))
             .map(Vec::as_slice)
     }
 
+    /// Returns the entire subcategory-to-decode-table map for `lang` with zero per-subcategory
+    /// language string allocations.
+    pub(crate) fn decode_tables_for_lang(
+        &self,
+        lang: &str,
+    ) -> Option<&HashMap<u32, Vec<(f32, String)>>> {
+        let lang_key = as_lower_cow(lang);
+        self.decode_by_lang.get(lang_key.as_ref())
+    }
+
     /// Returns all entries map for `lang` (for proximity candidate verification).
     pub(crate) fn entries_for_lang(&self, lang: &str) -> Option<&HashMap<String, Vec<SenseCandidate>>> {
-        let lang_key = lang.to_lowercase();
-        self.entries_by_lang.get(&lang_key)
+        let lang_key = as_lower_cow(lang);
+        self.entries_by_lang.get(lang_key.as_ref())
     }
 
     /// Returns deletion-signature index for `lang` for `O(1)` amortized lookup.
     pub(crate) fn deletions_for_lang(&self, lang: &str) -> Option<&HashMap<String, Vec<String>>> {
-        let lang_key = lang.to_lowercase();
-        self.deletions_by_lang.get(&lang_key)
+        let lang_key = as_lower_cow(lang);
+        self.deletions_by_lang.get(lang_key.as_ref())
+    }
+}
+
+#[inline]
+fn as_lower_cow(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.is_ascii() && !s.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        std::borrow::Cow::Owned(s.to_lowercase())
     }
 }
 

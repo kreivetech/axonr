@@ -610,10 +610,24 @@ impl ReversibleLayer {
             }
         }
 
-        backend.batch_accumulate_outer(&mut grads.d_u2, &d_pre, hidden, self.half_dim, self.rank, count)?;
+        backend.batch_accumulate_outer_deferred(
+            &mut grads.d_u2,
+            &d_pre,
+            hidden,
+            self.half_dim,
+            self.rank,
+            count,
+        )?;
         let mut d_hidden = vec![0.0f32; count * self.rank];
         backend.batch_matvec_transpose(&self.u2, self.half_dim, self.rank, &d_pre, count, &mut d_hidden)?;
-        backend.batch_accumulate_outer(&mut grads.d_v2, &d_hidden, y1_flat, self.rank, self.half_dim, count)?;
+        backend.batch_accumulate_outer_deferred(
+            &mut grads.d_v2,
+            &d_hidden,
+            y1_flat,
+            self.rank,
+            self.half_dim,
+            count,
+        )?;
         let mut d_y1_proj = vec![0.0f32; total];
         backend.batch_matvec_transpose(&self.v2, self.rank, self.half_dim, &d_hidden, count, &mut d_y1_proj)?;
 
