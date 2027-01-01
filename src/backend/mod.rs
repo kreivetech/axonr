@@ -1,4 +1,5 @@
-//! Compute backend abstractions for CPU, integrated GPU (iGPU), and consumer GPU execution.
+//! Compute backend abstractions separating dedicated VRAM GPUs (`DiscreteGpu`),
+//! cooperative host CPU + integrated UMA GPUs (`CpuAndIgpu`), and pure CPU (`Cpu`).
 //!
 //! Defines the minimal set of low-level numerical primitives required across Phases 1 to 5
 //! so the core engine stays independent of external ML frameworks or vendor-locked runtimes.
@@ -7,43 +8,81 @@ pub mod cpu;
 pub mod gpu;
 #[cfg(feature = "wgpu")]
 mod gpu_cache;
+#[cfg(feature = "wgpu")]
+mod gpu_dispatch;
 pub mod gpu_shaders;
+pub mod gpu_temporal;
+pub mod gpu_temporal_shaders;
 pub mod hardware;
 
 use crate::error::{AxonError, ErrorCode, Result};
 
 pub use cpu::CpuBackend;
 pub use gpu::GpuBackend;
-pub use hardware::{GpuInfo, GpuKind, HardwareDetector, HardwareInfo};
+pub use gpu_temporal::{TemporalBackwardBatch, TemporalForwardBatch};
+pub use hardware::{
+    ExecutionEnvironment, GpuInfo, GpuKind, HardwareDetector, HardwareInfo, IGPU_DISPATCH_MIN_OPS,
+    classify_environment, resolve_thread_count,
+};
 
-/// Runtime-selected compute backend (automatically picks hardware iGPU/GPU when enabled
-/// and available, falling back cleanly to calibrated multi-thread CPU).
+/// Runtime-selected compute backend explicitly separating dedicated GPUs, cooperative
+/// CPU + integrated UMA GPUs, and calibrated multi-thread host CPU execution.
 #[derive(Debug, Clone)]
 pub enum ActiveBackend {
-    /// Native host CPU backend.
+    /// Dedicated GPU with independent VRAM (maximizes VRAM residency and temporal fusion).
+    DiscreteGpu(GpuBackend),
+    /// Cooperative host CPU + integrated GPU sharing unified host memory (UMA).
+    CpuAndIgpu {
+        /// Integrated GPU backend used for heavy parallel batch dispatches.
+        igpu: GpuBackend,
+        /// Multi-threaded host CPU backend used for low-latency micro-steps.
+        cpu: CpuBackend,
+    },
+    /// Native multi-threaded host CPU backend.
     Cpu(CpuBackend),
-    /// Active hardware GPU or iGPU (`wgpu`) backend.
-    Gpu(GpuBackend),
 }
 
 impl ActiveBackend {
-    /// Automatically selects a hardware GPU/iGPU via `wgpu` when compiled with
-    /// `features = ["igpu"]` and an adapter is available, otherwise returns a
-    /// hardware-calibrated [`CpuBackend`].
+    /// Automatically detects host hardware and selects [`Self::DiscreteGpu`],
+    /// [`Self::CpuAndIgpu`], or [`Self::Cpu`].
     pub fn auto_detect() -> Self {
+        let hw = HardwareDetector::new().detect_system();
+        Self::from_hardware(&hw, hw.recommended_threads)
+    }
+
+    /// Selects the optimal backend for `hw` using `cpu_threads` worker threads on CPU paths.
+    pub fn from_hardware(hw: &HardwareInfo, cpu_threads: usize) -> Self {
+        let threads = cpu_threads.max(1);
         if let Some(gpu) = GpuBackend::global() {
-            return Self::Gpu(gpu);
+            if !gpu.is_integrated() {
+                return Self::DiscreteGpu(gpu);
+            }
+            if hw.ram_total_mb >= 3500 {
+                return Self::CpuAndIgpu {
+                    igpu: gpu,
+                    cpu: CpuBackend::new(threads),
+                };
+            }
         }
-        let info = HardwareDetector::new().detect_system();
-        Self::Cpu(CpuBackend::new(info.recommended_threads))
+        Self::Cpu(CpuBackend::new(threads))
+    }
+
+    /// Returns the classified [`ExecutionEnvironment`] of this active backend.
+    pub const fn environment(&self) -> ExecutionEnvironment {
+        match self {
+            Self::DiscreteGpu(_) => ExecutionEnvironment::DiscreteGpu,
+            Self::CpuAndIgpu { .. } => ExecutionEnvironment::CpuAndIgpu,
+            Self::Cpu(_) => ExecutionEnvironment::CpuOnly,
+        }
     }
 }
 
 impl ComputeBackend for ActiveBackend {
     fn capabilities(&self) -> BackendCapabilities {
         match self {
-            Self::Cpu(b) => b.capabilities(),
-            Self::Gpu(b) => b.capabilities(),
+            Self::DiscreteGpu(gpu) => gpu.capabilities(),
+            Self::CpuAndIgpu { igpu, .. } => igpu.capabilities(),
+            Self::Cpu(cpu) => cpu.capabilities(),
         }
     }
 
@@ -56,8 +95,15 @@ impl ComputeBackend for ActiveBackend {
         out: &mut [f32],
     ) -> Result<()> {
         match self {
-            Self::Cpu(b) => b.matvec(matrix, rows, cols, x, out),
-            Self::Gpu(b) => b.matvec(matrix, rows, cols, x, out),
+            Self::DiscreteGpu(gpu) => gpu.matvec(matrix, rows, cols, x, out),
+            Self::CpuAndIgpu { igpu, cpu } => {
+                if rows.saturating_mul(cols) >= IGPU_DISPATCH_MIN_OPS {
+                    igpu.matvec(matrix, rows, cols, x, out)
+                } else {
+                    cpu.matvec(matrix, rows, cols, x, out)
+                }
+            }
+            Self::Cpu(cpu) => cpu.matvec(matrix, rows, cols, x, out),
         }
     }
 
@@ -70,15 +116,29 @@ impl ComputeBackend for ActiveBackend {
         out: &mut [f32],
     ) -> Result<()> {
         match self {
-            Self::Cpu(b) => b.matvec_transpose(matrix, rows, cols, x, out),
-            Self::Gpu(b) => b.matvec_transpose(matrix, rows, cols, x, out),
+            Self::DiscreteGpu(gpu) => gpu.matvec_transpose(matrix, rows, cols, x, out),
+            Self::CpuAndIgpu { igpu, cpu } => {
+                if rows.saturating_mul(cols) >= IGPU_DISPATCH_MIN_OPS {
+                    igpu.matvec_transpose(matrix, rows, cols, x, out)
+                } else {
+                    cpu.matvec_transpose(matrix, rows, cols, x, out)
+                }
+            }
+            Self::Cpu(cpu) => cpu.matvec_transpose(matrix, rows, cols, x, out),
         }
     }
 
     fn accumulate_outer(&self, dst: &mut [f32], a: &[f32], b: &[f32]) -> Result<()> {
         match self {
-            Self::Cpu(b_end) => b_end.accumulate_outer(dst, a, b),
-            Self::Gpu(b_end) => b_end.accumulate_outer(dst, a, b),
+            Self::DiscreteGpu(gpu) => gpu.accumulate_outer(dst, a, b),
+            Self::CpuAndIgpu { igpu, cpu } => {
+                if dst.len() >= IGPU_DISPATCH_MIN_OPS {
+                    igpu.accumulate_outer(dst, a, b)
+                } else {
+                    cpu.accumulate_outer(dst, a, b)
+                }
+            }
+            Self::Cpu(cpu) => cpu.accumulate_outer(dst, a, b),
         }
     }
 
@@ -89,8 +149,15 @@ impl ComputeBackend for ActiveBackend {
         out: &mut [f32],
     ) -> Result<()> {
         match self {
-            Self::Cpu(b) => b.bitmask_jaccard_batch(query, candidates, out),
-            Self::Gpu(b) => b.bitmask_jaccard_batch(query, candidates, out),
+            Self::DiscreteGpu(gpu) => gpu.bitmask_jaccard_batch(query, candidates, out),
+            Self::CpuAndIgpu { igpu, cpu } => {
+                if candidates.len() >= 2048 {
+                    igpu.bitmask_jaccard_batch(query, candidates, out)
+                } else {
+                    cpu.bitmask_jaccard_batch(query, candidates, out)
+                }
+            }
+            Self::Cpu(cpu) => cpu.bitmask_jaccard_batch(query, candidates, out),
         }
     }
 
@@ -102,8 +169,15 @@ impl ComputeBackend for ActiveBackend {
         out: &mut [f32],
     ) -> Result<()> {
         match self {
-            Self::Cpu(b) => b.linear_prefix_scan(decay, inputs, initial, out),
-            Self::Gpu(b) => b.linear_prefix_scan(decay, inputs, initial, out),
+            Self::DiscreteGpu(gpu) => gpu.linear_prefix_scan(decay, inputs, initial, out),
+            Self::CpuAndIgpu { igpu, cpu } => {
+                if inputs.len() >= IGPU_DISPATCH_MIN_OPS {
+                    igpu.linear_prefix_scan(decay, inputs, initial, out)
+                } else {
+                    cpu.linear_prefix_scan(decay, inputs, initial, out)
+                }
+            }
+            Self::Cpu(cpu) => cpu.linear_prefix_scan(decay, inputs, initial, out),
         }
     }
 
@@ -117,8 +191,16 @@ impl ComputeBackend for ActiveBackend {
         out: &mut [f32],
     ) -> Result<()> {
         match self {
-            Self::Cpu(b) => b.batch_matvec(matrix, rows, cols, xs, count, out),
-            Self::Gpu(b) => b.batch_matvec(matrix, rows, cols, xs, count, out),
+            Self::DiscreteGpu(gpu) => gpu.batch_matvec(matrix, rows, cols, xs, count, out),
+            Self::CpuAndIgpu { igpu, cpu } => {
+                let ops = count.saturating_mul(rows).saturating_mul(cols);
+                if ops >= IGPU_DISPATCH_MIN_OPS {
+                    igpu.batch_matvec(matrix, rows, cols, xs, count, out)
+                } else {
+                    cpu.batch_matvec(matrix, rows, cols, xs, count, out)
+                }
+            }
+            Self::Cpu(cpu) => cpu.batch_matvec(matrix, rows, cols, xs, count, out),
         }
     }
 
@@ -132,8 +214,18 @@ impl ComputeBackend for ActiveBackend {
         out: &mut [f32],
     ) -> Result<()> {
         match self {
-            Self::Cpu(b) => b.batch_matvec_transpose(matrix, rows, cols, xs, count, out),
-            Self::Gpu(b) => b.batch_matvec_transpose(matrix, rows, cols, xs, count, out),
+            Self::DiscreteGpu(gpu) => {
+                gpu.batch_matvec_transpose(matrix, rows, cols, xs, count, out)
+            }
+            Self::CpuAndIgpu { igpu, cpu } => {
+                let ops = count.saturating_mul(rows).saturating_mul(cols);
+                if ops >= IGPU_DISPATCH_MIN_OPS {
+                    igpu.batch_matvec_transpose(matrix, rows, cols, xs, count, out)
+                } else {
+                    cpu.batch_matvec_transpose(matrix, rows, cols, xs, count, out)
+                }
+            }
+            Self::Cpu(cpu) => cpu.batch_matvec_transpose(matrix, rows, cols, xs, count, out),
         }
     }
 
@@ -147,8 +239,16 @@ impl ComputeBackend for ActiveBackend {
         count: usize,
     ) -> Result<()> {
         match self {
-            Self::Cpu(bk) => bk.batch_accumulate_outer(dst, a, b, rows, cols, count),
-            Self::Gpu(bk) => bk.batch_accumulate_outer(dst, a, b, rows, cols, count),
+            Self::DiscreteGpu(gpu) => gpu.batch_accumulate_outer(dst, a, b, rows, cols, count),
+            Self::CpuAndIgpu { igpu, cpu } => {
+                let ops = count.saturating_mul(rows).saturating_mul(cols);
+                if ops >= IGPU_DISPATCH_MIN_OPS {
+                    igpu.batch_accumulate_outer(dst, a, b, rows, cols, count)
+                } else {
+                    cpu.batch_accumulate_outer(dst, a, b, rows, cols, count)
+                }
+            }
+            Self::Cpu(cpu) => cpu.batch_accumulate_outer(dst, a, b, rows, cols, count),
         }
     }
 
@@ -162,22 +262,48 @@ impl ComputeBackend for ActiveBackend {
         count: usize,
     ) -> Result<()> {
         match self {
-            Self::Cpu(bk) => bk.batch_accumulate_outer_deferred(dst, a, b, rows, cols, count),
-            Self::Gpu(bk) => bk.batch_accumulate_outer_deferred(dst, a, b, rows, cols, count),
+            Self::DiscreteGpu(gpu) => {
+                gpu.batch_accumulate_outer_deferred(dst, a, b, rows, cols, count)
+            }
+            Self::CpuAndIgpu { igpu, cpu } => {
+                let ops = count.saturating_mul(rows).saturating_mul(cols);
+                if ops >= IGPU_DISPATCH_MIN_OPS {
+                    igpu.batch_accumulate_outer_deferred(dst, a, b, rows, cols, count)
+                } else {
+                    cpu.batch_accumulate_outer(dst, a, b, rows, cols, count)
+                }
+            }
+            Self::Cpu(cpu) => cpu.batch_accumulate_outer_deferred(dst, a, b, rows, cols, count),
         }
     }
 
     fn flush_grad(&self, dst: &mut [f32]) -> Result<()> {
         match self {
-            Self::Cpu(bk) => bk.flush_grad(dst),
-            Self::Gpu(bk) => bk.flush_grad(dst),
+            Self::DiscreteGpu(gpu) => gpu.flush_grad(dst),
+            Self::CpuAndIgpu { igpu, .. } => igpu.flush_grad(dst),
+            Self::Cpu(cpu) => cpu.flush_grad(dst),
         }
     }
 
     fn invalidate_cache(&self) {
         match self {
-            Self::Cpu(b) => b.invalidate_cache(),
-            Self::Gpu(b) => b.invalidate_cache(),
+            Self::DiscreteGpu(gpu) => gpu.invalidate_cache(),
+            Self::CpuAndIgpu { igpu, .. } => igpu.invalidate_cache(),
+            Self::Cpu(cpu) => cpu.invalidate_cache(),
+        }
+    }
+
+    fn try_temporal_forward_f(&self, job: TemporalForwardBatch<'_>) -> Result<bool> {
+        match self {
+            Self::DiscreteGpu(gpu) => gpu.try_temporal_forward_f(job),
+            Self::CpuAndIgpu { .. } | Self::Cpu(_) => Ok(false),
+        }
+    }
+
+    fn try_temporal_backward_f(&self, job: TemporalBackwardBatch<'_>) -> Result<bool> {
+        match self {
+            Self::DiscreteGpu(gpu) => gpu.try_temporal_backward_f(job),
+            Self::CpuAndIgpu { .. } | Self::Cpu(_) => Ok(false),
         }
     }
 }
@@ -360,4 +486,87 @@ pub trait ComputeBackend {
 
     /// Marks any backend-side cached weight buffers as stale after parameter updates.
     fn invalidate_cache(&self) {}
+
+    /// Attempts a single-dispatch full-sequence block-`F` forward layer scan in VRAM.
+    ///
+    /// Returns `Ok(true)` when executed on dedicated GPU hardware, or `Ok(false)` when
+    /// the caller should run the host/cooperative execution path.
+    fn try_temporal_forward_f(&self, _job: TemporalForwardBatch<'_>) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Attempts a single-dispatch full-sequence block-`F` reverse layer scan in VRAM.
+    ///
+    /// Returns `Ok(true)` when executed on dedicated GPU hardware, or `Ok(false)` when
+    /// the caller should run the host/cooperative execution path.
+    fn try_temporal_backward_f(&self, _job: TemporalBackwardBatch<'_>) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_backend_reports_matching_execution_environment() {
+        let cpu = ActiveBackend::Cpu(CpuBackend::new(2));
+        assert_eq!(cpu.environment(), ExecutionEnvironment::CpuOnly);
+
+        if let Some(gpu) = GpuBackend::global() {
+            let discrete = ActiveBackend::DiscreteGpu(gpu.clone());
+            assert_eq!(discrete.environment(), ExecutionEnvironment::DiscreteGpu);
+
+            let hybrid = ActiveBackend::CpuAndIgpu {
+                igpu: gpu,
+                cpu: CpuBackend::new(2),
+            };
+            assert_eq!(hybrid.environment(), ExecutionEnvironment::CpuAndIgpu);
+        }
+    }
+
+    #[test]
+    fn cpu_and_igpu_cooperative_dispatch_matches_cpu_across_thresholds() {
+        let Some(gpu) = GpuBackend::global() else {
+            return;
+        };
+        let cpu_ref = CpuBackend::single_thread();
+        let hybrid = ActiveBackend::CpuAndIgpu {
+            igpu: gpu,
+            cpu: CpuBackend::new(2),
+        };
+
+        // 1. Sub-threshold micro batch (routed to host CPU on UMA)
+        let rows = 32;
+        let cols = 64;
+        let small_cnt = 4; // 8,192 ops < IGPU_DISPATCH_MIN_OPS
+        let mat: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.03).sin()).collect();
+        let xs_small: Vec<f32> = (0..small_cnt * cols).map(|i| ((i as f32) * 0.07).cos()).collect();
+        let mut out_ref = vec![0.0f32; small_cnt * rows];
+        let mut out_hyb = vec![0.0f32; small_cnt * rows];
+        cpu_ref
+            .batch_matvec(&mat, rows, cols, &xs_small, small_cnt, &mut out_ref)
+            .expect("cpu small");
+        hybrid
+            .batch_matvec(&mat, rows, cols, &xs_small, small_cnt, &mut out_hyb)
+            .expect("hybrid small");
+        for (a, b) in out_ref.iter().zip(out_hyb.iter()) {
+            assert!((a - b).abs() < 1e-4, "small batch parity: {a} vs {b}");
+        }
+
+        // 2. Supra-threshold heavy batch (routed to iGPU shaders)
+        let big_cnt = 32; // 65,536 ops >= IGPU_DISPATCH_MIN_OPS
+        let xs_big: Vec<f32> = (0..big_cnt * cols).map(|i| ((i as f32) * 0.05).sin()).collect();
+        let mut out_ref_big = vec![0.0f32; big_cnt * rows];
+        let mut out_hyb_big = vec![0.0f32; big_cnt * rows];
+        cpu_ref
+            .batch_matvec(&mat, rows, cols, &xs_big, big_cnt, &mut out_ref_big)
+            .expect("cpu big");
+        hybrid
+            .batch_matvec(&mat, rows, cols, &xs_big, big_cnt, &mut out_hyb_big)
+            .expect("hybrid big");
+        for (a, b) in out_ref_big.iter().zip(out_hyb_big.iter()) {
+            assert!((a - b).abs() < 1e-4, "large batch parity: {a} vs {b}");
+        }
+    }
 }
