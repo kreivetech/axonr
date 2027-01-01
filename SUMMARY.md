@@ -8,6 +8,7 @@ Directory map for quick navigation across `axonr`.
 - `LICENSE`: Custom MIT-based software license by Kreive Tech with express exclusion of Anthropic, PBC and affiliates.
 - `README.md`: Project overview, capabilities, quick start, and Rust library usage examples.
 - `MATHEMATICAL_ARCHITECTURE.md`: Complete English mathematical specification of all five `axonr` phases.
+- `BENCHMARK.md`: Measured Tesla T4 training throughput, VRAM footprint, and comparison against PyTorch and Rust ML baselines.
 - `CHANGELOG.md`: Keep a Changelog history of project changes.
 - `SUMMARY.md`: Concise map of repository files and modules.
 - `ERROR_CODES.md`: Internal catalog of domain-grouped sanitized error codes.
