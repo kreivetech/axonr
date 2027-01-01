@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- Explicit runtime execution environment separation (`ExecutionEnvironment::{DiscreteGpu, CpuAndIgpu, CpuOnly}` in `src/backend/hardware.rs` and `ActiveBackend::{DiscreteGpu, CpuAndIgpu, Cpu}` in `src/backend/mod.rs`), pairing dedicated VRAM GPUs with full VRAM residency, UMA integrated GPUs with thresholded cooperative CPU+iGPU execution (`IGPU_DISPATCH_MIN_OPS`), and CPU-only hosts with calibrated multi-threading (`resolve_thread_count` and `AXONR_THREADS`).
+- Single-dispatch dedicated-GPU temporal scan engine (`src/backend/gpu_temporal.rs`, `src/backend/gpu_temporal_shaders.rs`, `src/layer/temporal_bridge.rs`) running full-sequence block-`F` forward and reverse scans inside VRAM to eliminate per-token PCIe `Maintain::Wait` round-trips, alongside extracted `wgpu` dispatch helpers (`src/backend/gpu_dispatch.rs`).
+- Streaming corpus lexicon warm-up, bounded background chunk prefetcher, and length-bucketed batch ordering (`warm_lexicon_from_path`, `ChunkPrefetcher`, and `length_bucketed_indices` in `src/tokenizer/stream.rs`).
+- Batched backend-dispatched head inference (`OutputHead::forward_batch_with_backend` and `AxonModel::encoder_mut`).
+
+### Changed
+- Widened category and subcategory identifiers from `u16` to `u32` across `SenseCoord`, `Lexicon`, modulation tables, layer slots, decoding, and checkpoints.
+- Added high-water active-slot tracking and lazy slot buffer allocation in `LayerState` (`src/layer/state.rs`, `src/layer/context.rs`) plus touched-slot gradient sizing and deferred outer-product accumulation across `backward_g_batch_with_cache` and `CrossHead::backward_batch_with_cache`.
+- Eliminated per-subcategory language string allocations and redundant decode-table hash probes in `decode_prediction_with_options` (`src/head/decode.rs`, `src/tokenizer/lexicon.rs`), and upgraded `evaluate_heldout` in `examples/train_chat.rs` to run batched on the active backend.
+
 ## [0.3.1] - 2026-12-29
 
 ### Added
