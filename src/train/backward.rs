@@ -214,8 +214,41 @@ fn backward_batch_layer(
     let (z_all, pre_f, hidden_f) =
         layer.eval_f_batch_with_backend(&x2_all, &ctx_hat_all, total_tokens, backend)?;
 
+    if let Some((prev_xs, prev_dys)) =
+        crate::layer::temporal_bridge::try_layer_temporal_backward(
+            layer,
+            batch_ys,
+            batch_dys,
+            batch_traces,
+            &x2_all,
+            &ctx_hat_all,
+            &z_all,
+            &pre_f,
+            &hidden_f,
+            &y1_all,
+            &dy2_all,
+            &d_y1_from_g_all,
+            total_tokens,
+            &mut grads,
+            backend,
+        )?
+    {
+        backend.flush_grad(&mut grads.d_u2)?;
+        backend.flush_grad(&mut grads.d_v2)?;
+        return Ok((prev_xs, prev_dys, grads));
+    }
+
     let mut d_gs = vec![vec![0.0f32; half_dim]; batch_size];
-    let mut d_slots = vec![vec![vec![0.0f32; half_dim]; k_max]; batch_size];
+    let mut d_slots: Vec<Vec<Vec<f32>>> = batch_traces
+        .iter()
+        .map(|traces| {
+            let needed = crate::layer::temporal_bridge::max_slots_touched(traces).max(1);
+            if needed > k_max {
+                return Err(AxonError::new(ErrorCode::InvalidLayerState));
+            }
+            Ok(vec![vec![0.0f32; half_dim]; needed])
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut d_z_from_g = vec![0.0f32; half_dim];
     let mut d_z_from_m = vec![0.0f32; half_dim];
 
@@ -328,6 +361,8 @@ fn backward_batch_layer(
         }
     }
 
+    backend.flush_grad(&mut grads.d_u2)?;
+    backend.flush_grad(&mut grads.d_v2)?;
     backend.flush_grad(&mut grads.d_u1)?;
     backend.flush_grad(&mut grads.d_v1)?;
 
@@ -348,7 +383,11 @@ fn backward_single_layer(
 
     let mut grads = LayerGrads::zeros(half_dim, layer.rank());
     let mut d_g = vec![0.0f32; half_dim];
-    let mut d_slots = vec![vec![0.0f32; half_dim]; k_max];
+    let needed_slots = crate::layer::temporal_bridge::max_slots_touched(traces).max(1);
+    if needed_slots > k_max {
+        return Err(AxonError::new(ErrorCode::InvalidLayerState));
+    }
+    let mut d_slots = vec![vec![0.0f32; half_dim]; needed_slots];
 
     let total_half = seq_len * half_dim;
     let mut y1_flat = Vec::with_capacity(total_half);
@@ -457,6 +496,9 @@ fn backward_single_layer(
         prev_xs[t] = x_t;
         prev_dys[t] = dx_t;
     }
+
+    backend.flush_grad(&mut grads.d_u2)?;
+    backend.flush_grad(&mut grads.d_v2)?;
 
     Ok((prev_xs, prev_dys, grads))
 }

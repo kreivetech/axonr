@@ -461,7 +461,7 @@ impl CrossHead {
             }
         }
 
-        backend.batch_accumulate_outer(
+        backend.batch_accumulate_outer_deferred(
             &mut grads.d_w_bit,
             d_p_bit_flat,
             &cache.h2,
@@ -510,7 +510,7 @@ impl CrossHead {
                 grads.d_b_mix2[j] += dp;
             }
         }
-        backend.batch_accumulate_outer(
+        backend.batch_accumulate_outer_deferred(
             &mut grads.d_w_mix2,
             &d_pre2,
             &cache.h1,
@@ -541,7 +541,7 @@ impl CrossHead {
                 grads.d_b_mix[j] += dp;
             }
         }
-        backend.batch_accumulate_outer(
+        backend.batch_accumulate_outer_deferred(
             &mut grads.d_w_mix,
             &d_pre1,
             ys_flat,
@@ -561,6 +561,10 @@ impl CrossHead {
         for i in 0..total_elems {
             dh1[i] += dy_mix[i];
         }
+
+        backend.flush_grad(&mut grads.d_w_bit)?;
+        backend.flush_grad(&mut grads.d_w_mix2)?;
+        backend.flush_grad(&mut grads.d_w_mix)?;
 
         Ok(dh1)
     }

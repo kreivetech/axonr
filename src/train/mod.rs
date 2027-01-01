@@ -8,7 +8,7 @@ pub mod optimizer;
 
 use std::path::Path;
 
-use crate::backend::{ActiveBackend, ComputeBackend, CpuBackend, GpuBackend};
+use crate::backend::{ActiveBackend, ComputeBackend, CpuBackend, HardwareDetector};
 use crate::config::{ModelConfig, TrainConfig};
 use crate::error::{AxonError, ErrorCode, Result};
 use crate::head::{
@@ -131,6 +131,11 @@ impl AxonModel {
     /// Returns a read-only reference to the Phase 2 [`InitialTensorEncoder`].
     pub fn encoder(&self) -> &InitialTensorEncoder {
         &self.encoder
+    }
+
+    /// Returns a mutable reference to the Phase 2 [`InitialTensorEncoder`] (reusing its cache).
+    pub fn encoder_mut(&mut self) -> &mut InitialTensorEncoder {
+        &mut self.encoder
     }
 
     /// Returns a read-only reference to the Phase 3 [`LayerStack`].
@@ -371,15 +376,12 @@ pub struct Trainer {
 }
 
 impl Trainer {
-    /// Creates a [`Trainer`] that automatically selects a hardware iGPU/GPU via `wgpu`
-    /// when `features = ["igpu"]` is active and an adapter is available, otherwise falling
-    /// back to a [`CpuBackend`] capped at `train_cfg.max_threads`.
+    /// Creates a [`Trainer`] that automatically selects [`ActiveBackend::DiscreteGpu`],
+    /// [`ActiveBackend::CpuAndIgpu`], or [`ActiveBackend::Cpu`] based on host hardware,
+    /// using `train_cfg.max_threads` for host CPU worker threads.
     pub fn new(model_cfg: &ModelConfig, train_cfg: TrainConfig) -> Result<Self> {
-        let threads = train_cfg.max_threads;
-        let backend = match GpuBackend::global() {
-            Some(gpu) => ActiveBackend::Gpu(gpu),
-            None => ActiveBackend::Cpu(CpuBackend::new(threads)),
-        };
+        let hw = HardwareDetector::new().detect_system();
+        let backend = ActiveBackend::from_hardware(&hw, train_cfg.max_threads);
         Self::with_backend(model_cfg, train_cfg, backend)
     }
 

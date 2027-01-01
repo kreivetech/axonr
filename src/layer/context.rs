@@ -88,7 +88,7 @@ fn read_context_inner(
         .map(|x2| x2.iter().map(|v| v * v).sum::<f32>().sqrt())
         .unwrap_or(0.0);
 
-    for (k, slot) in state.slots().iter().enumerate() {
+    for (k, slot) in state.populated_slots().iter().enumerate() {
         let base_w = slot_affinity(sense, slot, lambda);
         if base_w > 0.0 {
             let w = if let Some(x2) = x2_opt {
